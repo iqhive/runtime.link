@@ -159,3 +159,15 @@ func TestEnumIsSafeForConcurrentUse(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestValuesJSONReturnsIndependentValues(t *testing.T) {
+	type choice string
+	choices := enum.Register[choice, struct{ First, Second choice }]()
+	values := enum.ValuesJSON(choices.First)
+	values[0][1] = 'X'
+	values[1] = nil
+	again := enum.ValuesJSON(choices.First)
+	if string(again[0]) != `"First"` || string(again[1]) != `"Second"` {
+		t.Fatalf("registered values changed to %s", again)
+	}
+}

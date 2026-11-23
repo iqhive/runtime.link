@@ -310,6 +310,9 @@ func newPlan(name string, abi jit.ABI, goType reflect.Type, ldType ffi.Type, goN
 	if !dyncall.Enabled {
 		return nil, errNoCgo
 	}
+	if !cgo.Types.Known() {
+		return nil, fmt.Errorf("github.com/iqhive/runtime.link/api/call has no type table for this program's C library")
+	}
 	p := &plan{name: name, abi: abi, callee: abi, goType: goType, ldType: ldType}
 	if goType.Kind() != reflect.Func {
 		return nil, fmt.Errorf("github.com/iqhive/runtime.link/api/call cannot link %s to the non-function type %s", name, goType)
@@ -568,24 +571,42 @@ func unchecked(tag ffi.Type) error {
 
 func matchesType(t reflect.Type, rule ffi.Type) error {
 	t = unwrapped(t)
-	if rule.Name == "func" || isPointer(rule) {
-		if fn, ok := functionType(t); ok && rule.Name == "func" {
+	if rule.Name == "func" {
+		if fn, ok := functionType(t); ok {
 			// a function pointer that is handed on is called with the type that it is
 			// declared with, by Go or by whatever C function a Back is passed to next.
 			return matchesTag(fn, rule)
 		}
-		if isCallback(t) {
-			// a Back is the function pointer that it holds, here as it is for [Back.Set].
+		switch t.Kind() {
+		case reflect.Pointer, reflect.UnsafePointer, reflect.Uintptr:
+			return nil
+		}
+		return fmt.Errorf("go type %s doesn't match a C function pointer", t)
+	}
+	if isPointer(rule) {
+		if isCallback(t) && rule.Name == "void" {
+			// a Back is the opaque function pointer that it holds.
 			return nil
 		}
 		switch t.Kind() {
-		case reflect.Func, reflect.Pointer, reflect.String, reflect.UnsafePointer, reflect.Uintptr:
+		case reflect.String:
+			if rule.Name == "char" || rule.Name == "void" {
+				return nil
+			}
+		case reflect.Func:
+			if rule.Name == "void" {
+				return nil
+			}
+		case reflect.Pointer, reflect.UnsafePointer, reflect.Uintptr:
 			return nil
 		}
-		return fmt.Errorf("Go type %s doesn't match the C pointer '%s'", t, rule.Name)
+		return fmt.Errorf("go type %s doesn't match the C pointer '%s'", t, rule.Name)
+	}
+	if t.Kind() == reflect.Func || t.Kind() == reflect.String {
+		return fmt.Errorf("go type %s doesn't match the non-pointer C type '%s'", t, rule.Name)
 	}
 	if size := cgo.Types.LookupSize(rule.Name); size == 0 || size != t.Size() {
-		return fmt.Errorf("Go type %s doesn't match the C type '%s'", t, rule.Name)
+		return fmt.Errorf("go type %s doesn't match the C type '%s'", t, rule.Name)
 	}
 	if normal(cgo.Types.LookupKind(rule.Name)) == nil {
 		// a long double is as wide as some Go type on every platform, and C passes it like none of them.
@@ -593,7 +614,7 @@ func matchesType(t reflect.Type, rule ffi.Type) error {
 	}
 	// C passes a floating point value in another register than every other value of its size.
 	if isFloat(t.Kind()) != isFloat(cgo.Types.LookupKind(rule.Name)) {
-		return fmt.Errorf("Go type %s doesn't match the C type '%s'", t, rule.Name)
+		return fmt.Errorf("go type %s doesn't match the C type '%s'", t, rule.Name)
 	}
 	return nil
 }
@@ -742,6 +763,9 @@ func isAddress(t reflect.Type) bool {
 // the second argument can be inferred from the underlying capacity of
 // the Go value passed as the first argument.
 func (p *plan) inferred(rule ffi.Type) (encoder, error) {
+	if rule.Test.Inverted {
+		return nil, errors.New("cannot infer a value from a negated assertion")
+	}
 	// void is no value that can be passed, and a number converted to one panics.
 	target := normal(cgo.Types.LookupKind(rule.Name))
 	if target == nil || rule.Name == "void" {
@@ -840,6 +864,12 @@ func (p *plan) prepareResult(find []lookup) error {
 	if isVoid(rule) {
 		if wanted {
 			return fmt.Errorf("github.com/iqhive/runtime.link/api/call %s has no result for %s to return", p.name, p.goType)
+		}
+		if rule != nil && asserts(*rule) {
+			return fmt.Errorf("github.com/iqhive/runtime.link/api/call cannot check an assertion on the void result of %s", p.name)
+		}
+		if asserts(p.ldType) {
+			return fmt.Errorf("github.com/iqhive/runtime.link/api/call cannot check a second assertion on the void result of %s", p.name)
 		}
 		return nil
 	}

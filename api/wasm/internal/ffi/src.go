@@ -27,10 +27,10 @@ func (ffi *API) NewFunction(val any) Function {
 // given the handle holds val for as long as it keeps it, so val is counted
 // with what its handles hold.
 func (ffi *API) NewString(val string) String {
+	uint32Length(len(val))
 	ffi.refs.holdFits(uint64(len(val)))
-	id := ffi.refs.New(reflect.ValueOf(val))
-	ffi.refs.hold(id, uint64(len(val)))
-	return String(id)
+	val = strings.Clone(val)
+	return String(ffi.refs.NewHeld(reflect.ValueOf(val), uint64(len(val))))
 }
 
 // HasFunction reports whether f is the handle of a function that is open on
@@ -63,7 +63,7 @@ func held(refs *references, id uint64, kind reflect.Kind) reflect.Value {
 
 // Invoke calls the function behind pc for fn, a function of the same type, and
 // releases everything the call used. A trailing error reads as whether there was
-// one, then its message, as [flattenResults] sent it. Results that can't cross
+// one, then its message, as [prepareResults] sends it. Results that can't cross
 // are refused here, by name and before anything is sent, as the host won't
 // make the call.
 func (ffi *API) Invoke(ctx context.Context, fn api.Function, pc Function, args []reflect.Value) []reflect.Value {
@@ -104,12 +104,12 @@ func new_ref(refs *references, val reflect.Value) uint64 {
 	rvalue := val
 	switch rvalue.Kind() {
 	case reflect.String:
-		// A string is handed over as its own copy, for the guest to outlive
-		// what the host may reuse, so the copy is one a guest is given.
+		// A string is handed over as an exact-sized copy, so a short result
+		// cannot retain a larger host allocation after the original is gone.
+		uint32Length(rvalue.Len())
 		refs.holdFits(uint64(rvalue.Len()))
-		id := refs.New(reflect.ValueOf(rvalue.String()))
-		refs.hold(id, uint64(rvalue.Len()))
-		return id
+		text := strings.Clone(rvalue.String())
+		return refs.NewHeld(reflect.ValueOf(text), uint64(rvalue.Len()))
 	default:
 		return refs.New(rvalue)
 	}
@@ -184,14 +184,22 @@ func (h *handle[T, ID]) holdFits(bytes uint64) {
 	h.fits(bytes)
 }
 
-// hold records what a handle holds of the host, handed back once its End has
-// come and nothing else the guest holds is found to reach it.
-func (h *handle[T, ID]) hold(id ID, bytes uint64) {
+// NewHeld inserts a handle and its charge together, or inserts nothing. A
+// caller allocates after holdFits and calls this before returning the ID, so a
+// refused second check can leave the value for the garbage collector.
+func (h *handle[T, ID]) NewHeld(v T, bytes uint64) ID {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.open >= maxOpenHandles {
+		panic(fmt.Errorf("ffi: more than %d handles are open at once", maxOpenHandles))
+	}
 	h.fits(bytes)
-	h.charges.Store(uint64(id), int64(bytes))
+	h.open++
+	p := h.n.Add(1)
+	h.m.Store(p, v)
+	h.charges.Store(p, int64(bytes))
 	h.held += int64(bytes)
+	return ID(p)
 }
 
 // pin records bytes of the host that a guest has come to hold without a
@@ -202,6 +210,14 @@ func (h *handle[T, ID]) pin(bytes uint64) {
 	defer h.mu.Unlock()
 	h.fits(bytes)
 	h.since += int64(bytes)
+}
+
+// remeasure discards provisional charges after an operation that did not
+// commit, recomputing what the handles actually retained.
+func (h *handle[T, ID]) remeasure() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.measure()
 }
 
 // sink records bytes that a guest sent into a channel, and takes off those
@@ -216,16 +232,22 @@ func (h *handle[T, ID]) sink(bytes int64) {
 	h.sunk = max(h.sunk+bytes, 0)
 }
 
+// withinHeld reports the comparison without converting bytes to int64 or
+// adding it to the total, either of which could overflow before the check.
+func withinHeld(used int64, bytes uint64) bool {
+	return used >= 0 && maxHeldBytes >= 0 && used <= maxHeldBytes && bytes <= uint64(maxHeldBytes-used)
+}
+
 // fits panics if bytes more would take what the open handles hold of the host
 // past [maxHeldBytes]. The count that is kept as handles come and go is an
 // upper bound, so they are measured before a guest is refused for it. It is
 // called with h.mu held.
 func (h *handle[T, ID]) fits(bytes uint64) {
-	if h.held+h.since+h.kept+h.sunk+int64(bytes) <= maxHeldBytes {
+	if withinHeld(h.held+h.since+h.kept+h.sunk, bytes) {
 		return
 	}
 	h.measure()
-	if h.held+h.kept+h.sunk+int64(bytes) > maxHeldBytes {
+	if !withinHeld(h.held+h.kept+h.sunk, bytes) {
 		panic(fmt.Errorf("ffi: the open handles of a guest hold more than %d bytes of the host's", maxHeldBytes))
 	}
 }
@@ -234,18 +256,17 @@ func (h *handle[T, ID]) fits(bytes uint64) {
 // charged for, by following every one of them, and forgets what was counted
 // only because it might have been reachable. It is called with h.mu held.
 func (h *handle[T, ID]) measure() {
-	found := reached{seen: make(map[uintptr]struct{})}
+	var found reached
 	// The memory that a charge covers first, so that it isn't counted again
 	// where something else refers to it.
 	h.m.Range(func(id, value any) bool {
-		if _, charged := h.charges.Load(id); charged {
-			found.charged(value)
+		if charge, charged := h.charges.Load(id); charged {
+			found.charged(value, uint64(charge.(int64)))
 		}
 		return true
 	})
 	h.m.Range(func(id, value any) bool {
-		_, charged := h.charges.Load(id)
-		found.handle(value, charged)
+		found.handle(value)
 		return true
 	})
 	h.kept, h.since = found.bytes, 0
@@ -323,12 +344,10 @@ func New() API {
 				if _, err := io.CopyN(&b, r, int64(n)); err != nil {
 					panic(err)
 				}
-				s := String(ref_strings.New(reflect.ValueOf(b.String())))
-				refs.hold(uint64(s), uint64(n))
-				return s
+				return String(ref_strings.NewHeld(reflect.ValueOf(b.String()), uint64(n)))
 			},
 			Len: func(s String) uint32 {
-				return uint32(held(refs, uint64(s), reflect.String).Len())
+				return uint32Length(held(refs, uint64(s), reflect.String).Len())
 			},
 			Data: func(s String) Structure {
 				return Structure(new_ref(refs, reflect.ValueOf(&statefulDecoder{
@@ -339,6 +358,9 @@ func New() API {
 		},
 		Slice: Slices{
 			Make: func(t Type, l, c uint32) Slice {
+				if !fitsHostInt(uint64(l)) || !fitsHostInt(uint64(c)) {
+					panic("ffi: a slice length or capacity doesn't fit in the host's int")
+				}
 				rtype := ref_types.Get(t)
 				var bytes uint64
 				if rtype.Kind() == reflect.Slice {
@@ -346,32 +368,35 @@ func New() API {
 					madeFits(rtype.Elem(), uint64(max(l, c)))
 					refs.holdFits(bytes)
 				}
-				s := Slice(ref_slices.New(reflect.MakeSlice(rtype, int(l), int(c))))
-				refs.hold(uint64(s), bytes)
-				return s
+				value := reflect.MakeSlice(rtype, int(l), int(c))
+				return Slice(ref_slices.NewHeld(value, bytes))
 			},
 			Nil: func(s Slice) bool { return slice(s).IsNil() },
-			Cap: func(s Slice) uint32 { return uint32(slice(s).Cap()) },
-			Len: func(s Slice) uint32 { return uint32(slice(s).Len()) },
+			Cap: func(s Slice) uint32 { return uint32Length(slice(s).Cap()) },
+			Len: func(s Slice) uint32 { return uint32Length(slice(s).Len()) },
 			From: func(s Slice, idx uint32, end uint32) Slice {
+				if !fitsHostInt(uint64(idx)) || !fitsHostInt(uint64(end)) {
+					panic("ffi: a slice index doesn't fit in the host's int")
+				}
 				view := slice(s).Slice(int(idx), int(end))
-				s = Slice(ref_slices.New(view))
 				// A slice can reach everything from its index to the end
 				// of what it was taken of, which the slice it was taken
 				// of was holding for it.
-				refs.hold(uint64(s), uint64(view.Cap())*uint64(view.Type().Elem().Size()))
-				return s
+				bytes := uint64(view.Cap()) * uint64(view.Type().Elem().Size())
+				return Slice(ref_slices.NewHeld(view, bytes))
 			},
 			Data: func(s Slice) Structure { return Structure(s) },
 			Copy: func(dst Slice, src Slice) { reflect.Copy(slice(dst), slice(src)) },
 			Elem: func(s Slice, idx uint32) Pointer {
+				if !fitsHostInt(uint64(idx)) {
+					panic("ffi: a slice index doesn't fit in the host's int")
+				}
 				value := slice(s)
-				p := Pointer(refs.New(value.Index(int(idx))))
 				// A pointer to an element holds the whole array of its
 				// slice, for as long as it is open, so it is held for all
 				// of it, even once the slice is freed.
-				refs.hold(uint64(p), uint64(value.Cap())*uint64(value.Type().Elem().Size()))
-				return p
+				bytes := uint64(value.Cap()) * uint64(value.Type().Elem().Size())
+				return Pointer(ref_pointers.NewHeld(value.Index(int(idx)), bytes))
 			},
 			Free: func(s Slice) { ref_slices.End(s) },
 		},
@@ -380,9 +405,7 @@ func New() API {
 				rt := ref_types.Get(rtype)
 				madeFits(rt, 1)
 				refs.holdFits(uint64(rt.Size()))
-				p := Pointer(refs.New(reflect.New(rt).Elem()))
-				refs.hold(uint64(p), uint64(rt.Size()))
-				return p
+				return Pointer(ref_pointers.NewHeld(reflect.New(rt).Elem(), uint64(rt.Size())))
 			},
 			Data: func(p Pointer) Structure { return Structure(p) },
 			Nil:  func(p Pointer) bool { return ref_pointers.Get(p).IsNil() },
@@ -390,6 +413,9 @@ func New() API {
 		},
 		Channel: Channels{
 			Make: func(t Type, n uint32) Channel {
+				if !fitsHostInt(uint64(n)) {
+					panic("ffi: a channel capacity doesn't fit in the host's int")
+				}
 				rtype := ref_types.Get(t)
 				var bytes uint64
 				if rtype.Kind() == reflect.Chan {
@@ -397,9 +423,7 @@ func New() API {
 					madeFits(rtype.Elem(), uint64(n))
 					refs.holdFits(bytes)
 				}
-				c := Channel(ref_channels.New(reflect.MakeChan(rtype, int(n))))
-				refs.hold(uint64(c), bytes)
-				return c
+				return Channel(ref_channels.NewHeld(reflect.MakeChan(rtype, int(n)), bytes))
 			},
 			Nil:   func(c Channel) bool { return channel(c).IsNil() },
 			Len:   func(c Channel) int { return channel(c).Len() },
@@ -426,23 +450,21 @@ func New() API {
 				if err := resultsCross(fn.Type()); err != nil {
 					panic(err)
 				}
+				// An aggregate result is retained whole. Refuse one that
+				// cannot fit before asking the host function to make it.
+				refs.holdFits(resultsStorage(fn.Type()))
 				if fn.Type().NumIn() == 0 && fn.Type().NumOut() == 0 {
 					fn.Call(nil)
 					return 0
 				}
 				encoder := refs.Get(uint64(args)).Interface().(*statefulEncoder)
-				results := flattenResults(fn.Type(), encoder.call(ctx, fn))
+				results, held, total := prepareResults(fn.Type(), encoder.call(ctx, fn), refs.holdFits)
 				// The guest holds the results for as long as it keeps the
 				// handle it reads them from, and they are the host's memory.
-				var returned reached
-				returned.seen = make(map[uintptr]struct{})
-				for _, result := range results {
-					returned.value(result)
-				}
-				refs.pin(uint64(returned.bytes))
+				refs.pin(total)
 				return Structure(new_ref(refs, reflect.ValueOf(&statefulDecoder{
-					value: reflect.ValueOf(results),
-					state: 0,
+					results: results,
+					held:    held,
 				})))
 			},
 		},
@@ -456,9 +478,10 @@ func New() API {
 			Clear: func(m Map) { mapping(m).Clear() },
 			Key: func(m Map) Structure {
 				mtype := mapping(m).Type()
-				key := refs.New(reflect.New(mtype.Key()).Elem())
-				refs.hold(uint64(key), uint64(mtype.Key().Size()))
-				return Structure(key)
+				madeFits(mtype.Key(), 1)
+				refs.holdFits(uint64(mtype.Key().Size()))
+				key := reflect.New(mtype.Key()).Elem()
+				return Structure(refs.NewHeld(key, uint64(mtype.Key().Size())))
 			},
 			Delete: func(m Map, key Structure) { mapping(m).SetMapIndex(refs.Get(uint64(key)), reflect.Value{}) },
 			Data:   func(m Map) Structure { return Structure(m) },
@@ -605,51 +628,57 @@ func New() API {
 				},
 				Chan: func(s Structure, c Channel) {
 					structure := ref_structures.Get(s)
+					value := channel(c)
 					if kind := structure.Type().Kind(); kind == reflect.Chan {
-						structure.Set(reflect.ValueOf(channel(c)))
+						structure.Set(value)
 						return
 					}
-					encode(structure, reflect.ValueOf(c))
+					encodeReference(structure, value)
 				},
 				Func: func(s Structure, f Function) {
 					structure := ref_structures.Get(s)
+					value := function(f)
 					if kind := structure.Type().Kind(); kind == reflect.Func {
-						structure.Set(reflect.ValueOf(function(f)))
+						structure.Set(value)
 						return
 					}
-					encode(structure, reflect.ValueOf(f))
+					encodeReference(structure, value)
 				},
 				Structure: func(s Structure, t Structure) {
 					structure := ref_structures.Get(s)
+					value := ref_structures.Get(t)
 					if kind := structure.Type().Kind(); kind == reflect.Struct || kind == reflect.Interface {
-						structure.Set(ref_structures.Get(t))
+						structure.Set(value)
 						return
 					}
-					encode(structure, reflect.ValueOf(t))
+					encodeReference(structure, value)
 				},
 				Map: func(s Structure, m Map) {
 					structure := ref_structures.Get(s)
+					value := mapping(m)
 					if kind := structure.Type().Kind(); kind == reflect.Map {
-						structure.Set(reflect.ValueOf(mapping(m)))
+						structure.Set(value)
 						return
 					}
-					encode(structure, reflect.ValueOf(m))
+					encodeReference(structure, value)
 				},
 				Pointer: func(s Structure, p Pointer) {
 					structure := ref_structures.Get(s)
-					if kind := structure.Type().Kind(); kind == reflect.Ptr {
-						structure.Set(reflect.ValueOf(ref_pointers.Get(p)))
+					value := ref_pointers.Get(p)
+					if kind := structure.Type().Kind(); kind == reflect.Ptr && structure.Type() != reflect.TypeFor[*statefulEncoder]() {
+						structure.Set(value)
 						return
 					}
-					encode(structure, reflect.ValueOf(p))
+					encodeReference(structure, value)
 				},
 				Slice: func(s Structure, sl Slice) {
 					structure := ref_structures.Get(s)
+					value := slice(sl)
 					if kind := structure.Type().Kind(); kind == reflect.Slice {
-						structure.Set(reflect.ValueOf(slice(sl)))
+						structure.Set(value)
 						return
 					}
-					encode(structure, reflect.ValueOf(sl))
+					encodeReference(structure, value)
 				},
 				String: func(s Structure, str String) {
 					structure := ref_structures.Get(s)
@@ -662,29 +691,50 @@ func New() API {
 						structure.SetString(text.String())
 						return
 					case reflect.Chan:
-						refs.sink(int64(text.Len()) * bytesPerByte(structure.Type().Elem()))
+						bytes := int64(text.Len()) * bytesPerByte(structure.Type().Elem())
+						refs.sink(bytes)
+						sent := false
+						defer func() {
+							if !sent {
+								refs.sink(-bytes)
+							}
+						}()
+						encode(structure, text)
+						sent = true
+						return
 					case reflect.Pointer:
 						if elem := structure.Type().Elem(); elem.Kind() == reflect.Slice {
 							refs.pin(uint64(text.Len()) * uint64(bytesPerByte(elem)))
+							written := false
+							defer func() {
+								if !written {
+									refs.remeasure()
+								}
+							}()
+							encode(structure, text)
+							written = true
+							return
 						}
 					}
 					encode(structure, text)
 				},
 				Type: func(s Structure, t Type) {
 					structure := ref_structures.Get(s)
+					value := reflect.ValueOf(ref_types.Get(t))
 					if kind := structure.Type().Kind(); kind == reflect.Interface {
-						structure.Set(reflect.ValueOf(ref_types.Get(t)))
+						structure.Set(value)
 						return
 					}
-					encode(structure, reflect.ValueOf(t))
+					encodeReference(structure, value)
 				},
 				Field: func(s Structure, f Field) {
 					structure := ref_structures.Get(s)
-					if kind := structure.Type().Kind(); kind == reflect.Struct {
-						structure.FieldByIndex(ref_fields.Get(f).Index).Set(reflect.ValueOf(ref_fields.Get(f)))
+					value := reflect.ValueOf(ref_fields.Get(f))
+					if structure.Type() == value.Type() {
+						structure.Set(value)
 						return
 					}
-					encode(structure, reflect.ValueOf(f))
+					encodeReference(structure, value)
 				},
 			},
 			Decode: Decoding{
@@ -803,35 +853,35 @@ func New() API {
 				Chan: func(s Structure) Channel {
 					structure := ref_structures.Get(s)
 					if kind := structure.Type().Kind(); kind == reflect.Chan {
-						return Channel(ref_channels.New(structure.Interface().(reflect.Value)))
+						return Channel(new_ref(refs, structure))
 					}
 					return Channel(decodeRef(refs, structure, 0))
 				},
 				Func: func(s Structure) Function {
 					structure := ref_structures.Get(s)
 					if kind := structure.Type().Kind(); kind == reflect.Func {
-						return Function(ref_functions.New(structure.Interface().(reflect.Value)))
+						return Function(new_ref(refs, structure))
 					}
 					return Function(decodeRef(refs, structure, 0))
 				},
 				Map: func(s Structure) Map {
 					structure := ref_structures.Get(s)
 					if kind := structure.Type().Kind(); kind == reflect.Map {
-						return Map(ref_maps.New(structure.Interface().(reflect.Value)))
+						return Map(new_ref(refs, structure))
 					}
 					return Map(decodeRef(refs, structure, 0))
 				},
 				Pointer: func(s Structure) Pointer {
 					structure := ref_structures.Get(s)
-					if kind := structure.Type().Kind(); kind == reflect.Ptr {
-						return Pointer(ref_pointers.New(structure.Interface().(reflect.Value)))
+					if kind := structure.Type().Kind(); kind == reflect.Ptr && structure.Type() != reflect.TypeFor[*statefulDecoder]() {
+						return Pointer(new_ref(refs, structure))
 					}
 					return Pointer(decodeRef(refs, structure, 0))
 				},
 				Slice: func(s Structure) Slice {
 					structure := ref_structures.Get(s)
 					if kind := structure.Type().Kind(); kind == reflect.Slice {
-						return Slice(ref_slices.New(structure.Interface().(reflect.Value)))
+						return Slice(new_ref(refs, structure))
 					}
 					return Slice(decodeRef(refs, structure, 0))
 				},
@@ -897,9 +947,9 @@ func New() API {
 			Len: func(t Type) uint32 {
 				switch ref_types.Get(t).Kind() {
 				case reflect.Array, reflect.Slice, reflect.Map, reflect.Chan:
-					return uint32(ref_types.Get(t).Len())
+					return uint32Length(ref_types.Get(t).Len())
 				}
-				return uint32(ref_types.Get(t).NumField())
+				return uint32Length(ref_types.Get(t).NumField())
 			},
 			String: func(t Type) String { return String(ref_strings.New(reflect.ValueOf(ref_types.Get(t).String()))) },
 			Name: func(t Type) String {

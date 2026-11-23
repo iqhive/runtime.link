@@ -30,6 +30,7 @@ type Back[T any] struct {
 type backing struct {
 	mutex sync.Mutex
 	dyn   *dyncall.Callback
+	owned bool // a dyncall allocation, not a borrowed C function pointer
 }
 
 // backs keeps Set and setPointer from replacing the shared field of one [Back]
@@ -39,8 +40,8 @@ type backing struct {
 // copy of their own.
 var backs sync.Mutex
 
-func newBacking(dyn *dyncall.Callback) *backing {
-	return &backing{dyn: dyn}
+func newBacking(dyn *dyncall.Callback, owned bool) *backing {
+	return &backing{dyn: dyn, owned: owned}
 }
 
 func (shared *backing) load() *dyncall.Callback {
@@ -77,7 +78,7 @@ func (back Back[T]) pointer() unsafe.Pointer {
 
 func (back *Back[T]) setPointer(pointer unsafe.Pointer) {
 	backs.Lock()
-	back.shared = newBacking((*dyncall.Callback)(pointer))
+	back.shared = newBacking((*dyncall.Callback)(pointer), false)
 	backs.Unlock()
 }
 
@@ -107,7 +108,7 @@ func (back *Back[T]) Set(fn T) {
 		return
 	}
 	if dyn := dyncall.NewCallback(sig, newCallback(sig, function)); dyn != nil {
-		back.shared = newBacking(dyn)
+		back.shared = newBacking(dyn, true)
 	}
 }
 
@@ -129,13 +130,14 @@ func representable(fn reflect.Type) error {
 	return err
 }
 
-// Free releases the callback, foreign code must not call it afterwards. Freeing
-// any copy of a Back frees them all, and freeing it again does nothing.
+// Free releases the callback handle, foreign code must not call it afterwards.
+// Freeing any copy of a Back frees them all, and freeing it again does nothing.
+// A function pointer borrowed from C is not freed; only a callback made by Set is.
 func (back Back[T]) Free() {
 	if back.shared == nil {
 		return
 	}
-	if dyn := back.shared.take(); dyn != nil {
+	if dyn := back.shared.take(); dyn != nil && back.shared.owned {
 		dyn.Free()
 	}
 }

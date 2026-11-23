@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"sync"
 )
 
@@ -96,7 +97,7 @@ func Validate(val any) error {
 
 // ValuesJSON returns the JSON-encoded names of every value of val's enum type,
 // in declaration order, as recorded by [Register]. It returns nil if val's type
-// was never registered or is not a string type.
+// was never registered or is not a string type. Callers may modify the result.
 func ValuesJSON(val any) []json.RawMessage {
 	rvalue := reflect.ValueOf(val)
 	if rvalue.Kind() != reflect.String {
@@ -106,5 +107,10 @@ func ValuesJSON(val any) []json.RawMessage {
 	if !ok {
 		return nil
 	}
-	return entry.(info).json
+	names := entry.(info).json
+	values := make([]json.RawMessage, len(names))
+	for i, name := range names {
+		values[i] = slices.Clone(name)
+	}
+	return values
 }

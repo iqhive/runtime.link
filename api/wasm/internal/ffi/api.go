@@ -10,6 +10,8 @@ import (
 	"github.com/iqhive/runtime.link/api"
 )
 
+// API is owned by one guest and is not safe for concurrent use: its handles,
+// cursor state, and the values behind them follow one call at a time.
 type API struct {
 	api.Specification `api:"github.com/iqhive/runtime.link/ffi"`
 

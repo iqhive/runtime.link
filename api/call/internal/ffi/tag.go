@@ -215,7 +215,20 @@ func argument(tag string, scan *scanner.Scanner, pos int) (Argument, error) {
 	return arg, nil
 }
 
+const maxTagNesting = 256
+
 func parseType(tag string, scan *scanner.Scanner, pos int) (Type, error) {
+	return parseTypeDepth(tag, scan, pos, 0)
+}
+
+func parseTypeDepth(tag string, scan *scanner.Scanner, pos, depth int) (Type, error) {
+	if depth > maxTagNesting {
+		return Type{}, SyntaxError{
+			Tag: tag,
+			Pos: pos + scan.Pos().Column,
+			Err: errorString("too many nested function types"),
+		}
+	}
 	var (
 	//err error
 	)
@@ -282,7 +295,7 @@ func parseType(tag string, scan *scanner.Scanner, pos int) (Type, error) {
 				}
 			}
 			var arg Type
-			arg, err := parseType(tag, scan, pos)
+			arg, err := parseTypeDepth(tag, scan, pos, depth+1)
 			if err != nil {
 				return stype, xray.New(err)
 			}
@@ -306,7 +319,7 @@ func parseType(tag string, scan *scanner.Scanner, pos int) (Type, error) {
 		}
 		// a '.' here begins the '...' of a function pointer that returns nothing.
 		if !endOfType(skipSpace(scan)) && scan.Peek() != '.' {
-			ret, err := parseType(tag, scan, pos)
+			ret, err := parseTypeDepth(tag, scan, pos, depth+1)
 			if err != nil {
 				return stype, xray.New(err)
 			}

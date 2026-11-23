@@ -119,14 +119,15 @@ func NewReader(ctx context.Context, r io.Reader) Reader {
 		return offReader{closer}
 	}
 	b, err := io.ReadAll(r)
-	if err != nil {
-		return offReader{errReader{err: err, source: closer}}
-	}
-	return reader{
+	replay := reader{
 		Reader: bytes.NewReader(b),
 		record: b,
 		source: closer,
 	}
+	if err != nil {
+		return errReader{Reader: replay, err: err}
+	}
+	return replay
 }
 
 // reader keeps what was read in a plain slice. A [bytes.Buffer] embedded here
@@ -140,7 +141,7 @@ type reader struct {
 }
 
 func (r reader) Close() error   { return r.source.Close() }
-func (r reader) Bytes() []byte  { return r.record }
+func (r reader) Bytes() []byte  { return bytes.Clone(r.record) }
 func (r reader) String() string { return string(r.record) }
 
 type offReader struct {
@@ -150,13 +151,19 @@ type offReader struct {
 func (r offReader) Bytes() []byte  { return []byte(r.String()) }
 func (r offReader) String() string { return "xray not enabled" }
 
+// Embed only Reader so io.Copy also goes through Read and sees the source error.
 type errReader struct {
-	err    error
-	source io.Closer
+	Reader
+	err error
 }
 
-func (r errReader) Read(p []byte) (int, error) { return 0, r.err }
-func (r errReader) Close() error               { return r.source.Close() }
+func (r errReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if err == io.EOF {
+		return n, r.err
+	}
+	return n, err
+}
 
 // Writer with additional methods for introspecting what has been
 // written.
@@ -219,5 +226,5 @@ func (w writer) Write(p []byte) (int, error) {
 }
 
 func (w writer) Close() error   { return w.target.Close() }
-func (w writer) Bytes() []byte  { return w.record.Bytes() }
+func (w writer) Bytes() []byte  { return bytes.Clone(w.record.Bytes()) }
 func (w writer) String() string { return w.record.String() }

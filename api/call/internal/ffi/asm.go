@@ -10,6 +10,7 @@ import (
 	"strconv"
 
 	"github.com/iqhive/runtime.link/api/call/internal/abi"
+	"github.com/iqhive/runtime.link/api/call/internal/cgo"
 	"github.com/iqhive/runtime.link/api/call/internal/cpu"
 	"github.com/iqhive/runtime.link/api/call/internal/cpu/amd64"
 	"github.com/iqhive/runtime.link/api/call/internal/cpu/arm64"
@@ -42,7 +43,7 @@ func returnsValue(foreign Type) bool {
 }
 
 func valueOf(foreign Type) (abi.Value, error) {
-	if foreign.Free != 0 || foreign.Name == "func" {
+	if foreign.Free != 0 || foreign.Name == "func" || pointerRule(foreign) {
 		return abi.Values.Memory, nil
 	}
 	switch kind := Kind(foreign.Name); kind {
@@ -122,18 +123,36 @@ func floatCast(from, into reflect.Kind) []cpu.Instruction {
 	return nil
 }
 
+func isInteger(kind reflect.Kind) bool {
+	switch kind {
+	case reflect.Bool,
+		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return true
+	default:
+		return false
+	}
+}
+
+func isScalar(kind reflect.Kind) bool { return isInteger(kind) || isFloat(kind) }
+
 // argumentCast returns the instructions that turn a Go value into a value of
 // a C type. C expects a type narrower than int to have been promoted to one.
 func argumentCast(from reflect.Kind, into Type) ([]cpu.Instruction, error) {
 	kind := Kind(into.Name)
-	if isFloat(from) != isFloat(kind) {
+	if !isScalar(from) || !isScalar(kind) || isFloat(from) != isFloat(kind) {
 		return nil, fmt.Errorf("unsupported conversion from %s to %s", from, into.Name)
 	}
 	if isFloat(from) {
 		return floatCast(from, kind), nil
 	}
+	if into.Name == "bool" && from != reflect.Bool {
+		// C's bool is whether the whole value is nonzero, not whether its
+		// least-significant byte happens to be nonzero.
+		return []cpu.Instruction{cpu.NewFunc(cpu.Bool)}, nil
+	}
 	casts := widened(from)
-	if kind != from && Sizeof(into.Name) < 4 {
+	if kind != from && Sizeof(into.Name) <= 4 {
 		casts = append(casts, widened(kind)...)
 	}
 	return casts, nil
@@ -145,7 +164,7 @@ func resultCast(from Type, into reflect.Kind) ([]cpu.Instruction, error) {
 	if from.Free != 0 {
 		kind = reflect.Uintptr
 	}
-	if isFloat(kind) != isFloat(into) {
+	if !isScalar(kind) || !isScalar(into) || isFloat(kind) != isFloat(into) {
 		return nil, fmt.Errorf("unsupported conversion from %s to %s", from.Name, into)
 	}
 	if isFloat(kind) {
@@ -232,7 +251,27 @@ func compared(test Assertions, kind reflect.Kind) (Argument, []cpu.Instruction, 
 	return arg, ops, nil
 }
 
+// validateSignature rejects declarations that would otherwise be used as
+// unchecked indices into the Go signature or its ABI locations.
+func validateSignature(fn reflect.Type, foreign Type) error {
+	if !cgo.Types.Known() {
+		return errors.New("lib.compile has no type table for this program's C library")
+	}
+	if fn.Kind() != reflect.Func {
+		return fmt.Errorf("lib.compile cannot compile a call as %s, which is not a function", fn)
+	}
+	for i, arg := range foreign.Args {
+		if arg.Maps < 0 || arg.Maps > fn.NumIn() {
+			return fmt.Errorf("lib.compile argument %d maps to Go argument %d, but %s has %d", i+1, arg.Maps, fn, fn.NumIn())
+		}
+	}
+	return nil
+}
+
 func CompileReliably(fn reflect.Type, foreign Type) (src *cpu.Program, err error) {
+	if err := validateSignature(fn, foreign); err != nil {
+		return nil, xray.New(err)
+	}
 	abifn := abi.FunctionOf(fn)
 	internal, err := abi.Internal(abifn)
 	if err != nil {
@@ -250,6 +289,9 @@ func CompileReliably(fn reflect.Type, foreign Type) (src *cpu.Program, err error
 }
 
 func CompileForSpeed(fn reflect.Type, foreign Type) (*cpu.Program, error) {
+	if err := validateSignature(fn, foreign); err != nil {
+		return nil, xray.New(err)
+	}
 	abifn := abi.FunctionOf(fn)
 	internal, err := abi.Internal(abifn)
 	if err != nil {
@@ -294,6 +336,9 @@ func compile(fn reflect.Type, foreign Type, internal, external abi.CallingConven
 	}
 	if foreign.Call.Name != "" {
 		return src, xray.New(errors.New("lib.compile doesn't support calling a symbol on failure"))
+	}
+	if hasAssertion(foreign.Test) {
+		return src, xray.New(errors.New("lib.compile doesn't support a second result assertion"))
 	}
 	for i, arg := range abi.FunctionOf(fn).Args {
 		src.Pin(arg.Pin(internal.Args[i])...)
@@ -360,7 +405,7 @@ func compileArgument(src *cpu.Program, from reflect.Type, into Type, read, send 
 	if hasAssertion(into.Test) {
 		return xray.New(errors.New("lib.compile doesn't support assertions on arguments"))
 	}
-	if into.Free == 0 && into.Name != "func" { // value types.
+	if into.Free == 0 && into.Name != "func" && !pointerRule(into) { // value types.
 		casts, err := argumentCast(from.Kind(), into)
 		if err != nil {
 			return xray.New(err)
@@ -450,7 +495,11 @@ func compileOperand(src *cpu.Program, fn reflect.Type, foreign Type, internal ab
 	if err := add(src, instructions, err); err != nil {
 		return err
 	}
-	src.Add(widened(fn.In(index).Kind())...)
+	casts, err := argumentCast(fn.In(index).Kind(), foreign.Args[arg.Index-1])
+	if err != nil {
+		return err
+	}
+	src.Add(casts...)
 	src.Add(cpu.NewFunc(cpu.SwapAssert))
 	return nil
 }

@@ -7,11 +7,15 @@ import (
 )
 
 type statefulDecoder struct {
-	value reflect.Value
-	state int
+	value   reflect.Value // a string being read one byte at a time
+	results []reflect.Value
+	state   int // byte index into value, or the next result
+	slots   []slot
+	pending reflect.Value // the imaginary part of a complex result
+	held    uint64        // inline aggregate storage in results
 }
 
-// Decode fills dst from val, reading what [flatten] lists on the other side:
+// Decode fills dst from val, reading the leaves the other side sends:
 // scalars widened as in [API.Encode], and strings.
 func (ffi *API) Decode(dst any, val Structure) {
 	value := reflect.ValueOf(dst)
@@ -22,6 +26,9 @@ func (ffi *API) Decode(dst any, val Structure) {
 }
 
 func (ffi *API) decode(value reflect.Value, val Structure) {
+	if value.IsValid() && value.Type().Size() == 0 {
+		return
+	}
 	switch value.Kind() {
 	case reflect.Bool:
 		value.SetBool(ffi.Structure.Decode.Bool(val))
@@ -64,7 +71,7 @@ func cannotCross(rtype reflect.Type) error {
 
 // resultsCross returns an error that names the first of fn's results that
 // [API.Decode] can't read, or nil if it reads them all. A trailing error
-// always crosses, see [flattenResults].
+// always crosses, see [prepareResults].
 func resultsCross(fn reflect.Type) error {
 	for i := range fn.NumOut() {
 		result := fn.Out(i)
@@ -104,46 +111,185 @@ func crosses(rtype reflect.Type) error {
 	}
 }
 
-// flatten appends value to leaves as [API.Decode] reads it, depth first. Complex
-// numbers come apart because no wasm result can hold one.
-func flatten(leaves []reflect.Value, value reflect.Value) []reflect.Value {
+// resultsStorage returns the inline aggregate storage that a result handle
+// will retain. It rejects an oversized value before the host function runs.
+func resultsStorage(fn reflect.Type) (bytes uint64) {
+	for i := range fn.NumOut() {
+		if i == fn.NumOut()-1 && fn.Out(i).Implements(reflect.TypeFor[error]()) {
+			continue
+		}
+		if storage := aggregateStorage(fn.Out(i)); storage > 0 {
+			madeFits(fn.Out(i), 1)
+			bytes += storage
+		}
+	}
+	return bytes
+}
+
+// hasStrings reports whether cloning value is necessary to detach every string
+// it retains from a larger host allocation.
+func hasStrings(rtype reflect.Type) bool {
+	switch rtype.Kind() {
+	case reflect.String:
+		return true
+	case reflect.Array:
+		return rtype.Len() > 0 && hasStrings(rtype.Elem())
+	case reflect.Struct:
+		for i := range rtype.NumField() {
+			if hasStrings(rtype.Field(i).Type) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func cloneResult(value reflect.Value, reserve func(uint64)) reflect.Value {
+	if !hasStrings(value.Type()) {
+		return value
+	}
 	switch value.Kind() {
+	case reflect.String:
+		text := value.String()
+		reserve(uint64(len(text)))
+		return reflect.ValueOf(strings.Clone(text)).Convert(value.Type())
+	case reflect.Array:
+		clone := reflect.New(value.Type()).Elem()
+		for i := range value.Len() {
+			clone.Index(i).Set(cloneResult(value.Index(i), reserve))
+		}
+		return clone
 	case reflect.Struct:
 		fields := reflect.New(value.Type()).Elem()
 		fields.Set(value)
+		clone := reflect.New(value.Type()).Elem()
 		for i := range fields.NumField() {
-			leaves = flatten(leaves, reachable(fields.Field(i)))
+			reachable(clone.Field(i)).Set(cloneResult(reachable(fields.Field(i)), reserve))
 		}
-		return leaves
-	case reflect.Array:
-		for i := range value.Len() {
-			leaves = flatten(leaves, value.Index(i))
-		}
-		return leaves
-	case reflect.Complex64, reflect.Complex128:
-		c := value.Complex()
-		return append(leaves, reflect.ValueOf(real(c)), reflect.ValueOf(imag(c)))
+		return clone
 	default:
-		return append(leaves, value)
+		return value
 	}
 }
 
-// flattenResults lists what fn returned. A trailing error crosses as whether
-// there was one, then its message, because a guest can't hold a host error.
-func flattenResults(fn reflect.Type, results []reflect.Value) []reflect.Value {
-	var leaves []reflect.Value
+// prepareResults detaches all result strings and represents a trailing error as
+// whether there was one and its message. It does not flatten aggregates: the
+// decoder walks them one leaf at a time. Every allocation is reserved before it
+// is made, and total includes both aggregate storage and exact string copies.
+func prepareResults(fn reflect.Type, results []reflect.Value, fits func(uint64)) (prepared []reflect.Value, held, total uint64) {
+	prepared = make([]reflect.Value, 0, len(results)+1)
+	reserve := func(bytes uint64) {
+		if bytes > ^uint64(0)-total {
+			panic("ffi: the size of a function's results overflows the host's accounting")
+		}
+		total += bytes
+		fits(total)
+	}
 	for i, result := range results {
 		if i == len(results)-1 && result.Type().Implements(reflect.TypeFor[error]()) {
 			err, failed := result.Interface().(error)
 			var message string
 			if failed {
-				message = err.Error()
+				text := err.Error()
+				reserve(uint64(len(text)))
+				message = strings.Clone(text)
 			}
-			return append(leaves, reflect.ValueOf(failed), reflect.ValueOf(message))
+			return append(prepared, reflect.ValueOf(failed), reflect.ValueOf(message)), held, total
 		}
-		leaves = flatten(leaves, result)
+		storage := aggregateStorage(result.Type())
+		held += storage
+		reserve(storage)
+		prepared = append(prepared, cloneResult(result, reserve))
 	}
-	return leaves
+	return prepared, held, total
+}
+
+// next returns the next scalar in the results, depth first. Complex numbers
+// come apart because no wasm result can hold one.
+func (d *statefulDecoder) next() reflect.Value {
+	if d.value.IsValid() {
+		if d.state >= d.value.Len() {
+			panic("ffi: more bytes read than the string holds")
+		}
+		value := d.value.Index(d.state)
+		d.state++
+		return value
+	}
+	if d.pending.IsValid() {
+		value := d.pending
+		d.pending = reflect.Value{}
+		return value
+	}
+	for {
+		if len(d.slots) == 0 {
+			if d.state >= len(d.results) {
+				panic("ffi: more results read than the function returns")
+			}
+			value := d.results[d.state]
+			d.state++
+			if value.Type().Size() == 0 {
+				continue
+			}
+			switch value.Kind() {
+			case reflect.Struct:
+				if !value.CanAddr() {
+					fields := reflect.New(value.Type()).Elem()
+					fields.Set(value)
+					value = fields
+				}
+				d.slots = append(d.slots, slot{value: value})
+				continue
+			case reflect.Array:
+				d.slots = append(d.slots, slot{value: value})
+				continue
+			case reflect.Complex64, reflect.Complex128:
+				number := value.Complex()
+				d.pending = reflect.ValueOf(imag(number))
+				return reflect.ValueOf(real(number))
+			default:
+				return value
+			}
+		}
+
+		top := &d.slots[len(d.slots)-1]
+		var length int
+		if top.value.Kind() == reflect.Struct {
+			length = top.value.NumField()
+		} else {
+			length = top.value.Len()
+		}
+		if top.index >= length {
+			d.slots = d.slots[:len(d.slots)-1]
+			continue
+		}
+		var value reflect.Value
+		if top.value.Kind() == reflect.Struct {
+			value = reachable(top.value.Field(top.index))
+		} else {
+			value = top.value.Index(top.index)
+		}
+		top.index++
+		if value.Type().Size() == 0 {
+			continue
+		}
+		switch value.Kind() {
+		case reflect.Struct:
+			if !value.CanAddr() {
+				fields := reflect.New(value.Type()).Elem()
+				fields.Set(value)
+				value = fields
+			}
+			d.slots = append(d.slots, slot{value: value})
+		case reflect.Array:
+			d.slots = append(d.slots, slot{value: value})
+		case reflect.Complex64, reflect.Complex128:
+			number := value.Complex()
+			d.pending = reflect.ValueOf(imag(number))
+			return reflect.ValueOf(real(number))
+		default:
+			return value
+		}
+	}
 }
 
 // recv receives what a channel holds, without waiting for it: the guest
@@ -173,12 +319,7 @@ func decode[T any](structure reflect.Value) T {
 	case reflect.Pointer:
 		if structure.Type() == reflect.TypeFor[*statefulDecoder]() {
 			decoder := structure.Interface().(*statefulDecoder)
-			index := decoder.state
-			decoder.state++
-			item := decoder.value.Index(index)
-			if item.Type() == reflect.TypeFor[reflect.Value]() {
-				item = item.Interface().(reflect.Value)
-			}
+			item := decoder.next()
 			return item.Convert(reflect.TypeFor[T]()).Interface().(T)
 		}
 		return structure.Elem().Interface().(T)
@@ -207,10 +348,7 @@ func decodeRef(refs *references, structure reflect.Value, state int) uint64 {
 	case reflect.Pointer:
 		if structure.Type() == reflect.TypeFor[*statefulDecoder]() {
 			decoder := structure.Interface().(*statefulDecoder)
-			defer func() {
-				decoder.state++
-			}()
-			return decodeRef(refs, decoder.value, decoder.state)
+			return new_ref(refs, decoder.next())
 		}
 		return new_ref(refs, structure.Elem())
 	case reflect.Slice:
@@ -218,14 +356,14 @@ func decodeRef(refs *references, structure reflect.Value, state int) uint64 {
 			return new_ref(refs, structure.Index(state).Interface().(reflect.Value))
 		}
 		element := structure.Index(state)
-		id := new_ref(refs, element)
-		if element.Kind() != reflect.String {
-			// A handle to an element holds the whole array of its slice,
-			// even once the slice is freed, as the one from Slice.Elem does.
+		if element.Kind() == reflect.String {
 			// A string is handed over as a handle of its own.
-			refs.hold(id, uint64(structure.Cap())*uint64(element.Type().Size()))
+			return new_ref(refs, element)
 		}
-		return id
+		// A handle to an element holds the whole array of its slice,
+		// even once the slice is freed, as the one from Slice.Elem does.
+		bytes := uint64(structure.Cap()) * uint64(element.Type().Size())
+		return refs.NewHeld(element, bytes)
 	case reflect.String:
 		panic("ffi.decode: string not implemented")
 	case reflect.Struct:

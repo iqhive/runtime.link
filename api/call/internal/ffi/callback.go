@@ -4,6 +4,7 @@ package ffi
 
 import (
 	"errors"
+	"fmt"
 	"reflect"
 	"unsafe"
 
@@ -85,9 +86,91 @@ func callable(ftype reflect.Type) bool {
 	return true
 }
 
+// pointerRule reports whether a rule describes a pointer rather than a
+// value. A '*' with a comparison is an assertion about what is pointed to.
+func pointerRule(rule Type) bool {
+	switch rule.Free {
+	case '$', '&', '*', '~', '+':
+		return true
+	}
+	return rule.Hash || (rule.Test.Indirect > 0 && !rule.Test.Equality.Check)
+}
+
+// callbackAssertion reports whether a rule promises a runtime check. Foreign
+// code calls a callback directly, so the call that passed it cannot make one.
+func callbackAssertion(rule Type) bool {
+	test := rule.Test
+	return test.Capacity || test.Lifetime.Check || test.Overlaps.Check ||
+		test.Equality.Check || test.MoreThan.Check || test.LessThan.Check
+}
+
+// callbackTypeMatches checks the representation that foreign code and Go use
+// for one value. Signed and unsigned integers of one width are interchangeable,
+// as C's ABI passes them alike; width and floating-point register class are not.
+func callbackTypeMatches(from reflect.Type, into Type) error {
+	if callbackAssertion(into) {
+		return fmt.Errorf("the assertion on '%s' cannot be checked in a callback", into.Name)
+	}
+	if into.Name == "func" {
+		switch from.Kind() {
+		case reflect.Func, reflect.Pointer, reflect.UnsafePointer, reflect.Uintptr:
+			return nil
+		}
+		return fmt.Errorf("go type %s doesn't match a C function pointer", from)
+	}
+	if pointerRule(into) {
+		switch from.Kind() {
+		case reflect.String:
+			if into.Name == "char" || into.Name == "void" {
+				return nil
+			}
+		case reflect.Func:
+			if into.Name == "void" {
+				return nil
+			}
+		case reflect.Pointer, reflect.UnsafePointer, reflect.Uintptr:
+			return nil
+		}
+		return fmt.Errorf("go type %s doesn't match the C pointer '%s'", from, into.Name)
+	}
+	if from.Kind() == reflect.Func || from.Kind() == reflect.String {
+		return fmt.Errorf("go type %s doesn't match the non-pointer C type '%s'", from, into.Name)
+	}
+	kind := Kind(into.Name)
+	if kind == reflect.Invalid || kind == reflect.Array || kind == reflect.Struct || Sizeof(into.Name) != from.Size() {
+		return fmt.Errorf("go type %s doesn't match the C type '%s'", from, into.Name)
+	}
+	if isFloat(from.Kind()) != isFloat(kind) {
+		return fmt.Errorf("go type %s doesn't match the C type '%s'", from, into.Name)
+	}
+	return nil
+}
+
+func callbackSignatureMatches(from reflect.Type, into Type) error {
+	if _, variadic := VariadicFrom(into); variadic {
+		return fmt.Errorf("unsupported variadic foreign callback %s", from)
+	}
+	if from.NumIn() != len(into.Args) {
+		return fmt.Errorf("%s doesn't match a C function with %d parameters", from, len(into.Args))
+	}
+	for i, arg := range into.Args {
+		if err := callbackTypeMatches(from.In(i), arg); err != nil {
+			return err
+		}
+	}
+	void := into.Func == nil || (into.Func.Name == "void" && !pointerRule(*into.Func))
+	if void != (from.NumOut() == 0) {
+		return fmt.Errorf("%s doesn't match the result of the C function", from)
+	}
+	if void {
+		return nil
+	}
+	return callbackTypeMatches(from.Out(0), *into.Func)
+}
+
 // callback is a lazy way to convert a Go function into an ABI-compatible one. It is slow and unsafe.
 // A more performant callback could be written that uses unsafe cpu.Registers to pass arguments and fetch
-// the return value on supported Go runtimes. Safety can be improved by appropriately handling the [Type] mapping.
+// the return value on supported Go runtimes.
 //
 // Each conversion allocates the C function that foreign code calls, along with
 // a handle that keeps the Go function reachable from it. They belong to the call
@@ -101,11 +184,18 @@ func callback(from reflect.Type, into Type) (func(cpu.Register) (cpu.Register, f
 	if !callable(from) {
 		return nil, xray.New(errors.New("unsupported callback type " + from.String()))
 	}
+	if err := callbackSignatureMatches(from, into); err != nil {
+		return nil, xray.New(err)
+	}
 	signature := newSignature(from)
 	retained := into.Free == '$' || into.Free == '~'
 	return func(reg cpu.Register) (cpu.Register, func()) {
 		ptr := reg.UnsafePointer()
 		function := reflect.NewAt(from, unsafe.Pointer(&ptr)).Elem()
+		if function.IsNil() {
+			reg.SetUnsafePointer(nil)
+			return reg, nil
+		}
 		compatible := dyncall.NewCallback(signature, func(cb *dyncall.Callback, args *dyncall.Args, result unsafe.Pointer) rune {
 			var values = make([]reflect.Value, len(signature.Args))
 			for i := range values {

@@ -16,11 +16,11 @@ var API api.Linker[func(string, ...any) string, func(string, string, ...any) (in
 type linker struct{}
 
 type candidate struct {
-	format string
-	prefix string
-	suffix string
-	search map[string]int
-	author reflect.Value
+	separators []string
+	prefix     string
+	suffix     string
+	distinct   map[string]struct{}
+	author     reflect.Value
 }
 
 // rank scores how much of value the format accounts for. A format that does
@@ -29,24 +29,41 @@ type candidate struct {
 // scanner reports a value that does not fit.
 func (c candidate) rank(value string) (score int) {
 	if c.prefix != "" {
-		if !strings.HasPrefix(value, c.prefix) {
+		var ok bool
+		if value, ok = strings.CutPrefix(value, c.prefix); !ok {
 			return 0
 		}
 		score++
 	}
 	if c.suffix != "" {
-		if !strings.HasSuffix(value, c.suffix) {
+		var ok bool
+		if value, ok = strings.CutSuffix(value, c.suffix); !ok {
 			return 0
 		}
 		score++
 	}
-	for key, count := range c.search {
-		if strings.Count(value, key) != count {
+	// Consume literal separators in order. Only the intervening fields can
+	// contain extra separators. A colon inside a "::" literal is accounted for.
+	for _, sep := range c.separators {
+		field, rest, ok := strings.Cut(value, sep)
+		if !ok || c.containsSeparator(field) {
 			return 0
 		}
-		score++
+		value = rest
 	}
-	return score
+	if c.containsSeparator(value) {
+		return 0
+	}
+	return score + len(c.distinct)
+}
+
+func (c candidate) containsSeparator(field string) bool {
+	for sep := range c.distinct {
+		if strings.Contains(field, sep) {
+			return true
+		}
+	}
+	return false
 }
 
 var anyType = reflect.TypeOf([0]any{}).Elem()
@@ -59,7 +76,7 @@ func (l linker) fill(structure api.Structure, sscanf func(string, string, ...any
 		}
 
 		// parsers
-		if fn.NumIn() == 1 && fn.Type.In(0).Kind() == reflect.String && fn.Type.NumOut() > 1 && fn.Type.Out(fn.Type.NumOut()-1) == errType {
+		if fn.NumIn() == 1 && fn.In(0).Kind() == reflect.String && fn.Type.NumOut() > 1 && fn.Type.Out(fn.Type.NumOut()-1) == errType {
 			fn.Make(func(ctx context.Context, args []reflect.Value) ([]reflect.Value, error) {
 				var results = make([]any, fn.NumOut())
 				for i := 0; i < fn.NumOut(); i++ {
@@ -75,7 +92,7 @@ func (l linker) fill(structure api.Structure, sscanf func(string, string, ...any
 				}
 				return rvalues, nil
 			})
-			stype := fn.Type.In(0)
+			stype := fn.In(0)
 			tag, ok := fn.Tags.Lookup("fmts")
 			if !ok {
 				continue
@@ -86,20 +103,20 @@ func (l linker) fill(structure api.Structure, sscanf func(string, string, ...any
 				prefix = ""
 			}
 			split := strings.Split(format, "%v")
-			var suffix string
-			if !strings.HasSuffix(format, "%v") {
-				suffix = split[len(split)-1]
-			}
-			var search = make(map[string]int)
-			for i := 0; i < len(split)-1; i++ {
-				search[split[i]] += 1
+			suffix := split[len(split)-1]
+			separators := split[:len(split)-1]
+			distinct := make(map[string]struct{})
+			for _, sep := range separators {
+				if sep != "" {
+					distinct[sep] = struct{}{}
+				}
 			}
 			formats[stype] = append(formats[stype], candidate{
-				format: tag,
-				prefix: prefix,
-				suffix: suffix,
-				search: search,
-				author: fn.Impl,
+				separators: separators,
+				prefix:     prefix,
+				suffix:     suffix,
+				distinct:   distinct,
+				author:     fn.Impl,
 			})
 		}
 	}
@@ -122,8 +139,8 @@ func (l linker) link(structure api.Structure, sprintf func(string, ...any) strin
 			continue
 		}
 		// Parser Function.
-		if fn.Type.NumOut() == 1 && fn.Type.Out(0) == anyType && fn.Type.NumIn() == 1 && fn.Type.In(0).Kind() == reflect.String {
-			candidates := formats[fn.Type.In(0)]
+		if fn.Type.NumOut() == 1 && fn.Type.Out(0) == anyType && fn.NumIn() == 1 && fn.In(0).Kind() == reflect.String {
+			candidates := formats[fn.In(0)]
 			fn.Make(func(ctx context.Context, args []reflect.Value) ([]reflect.Value, error) {
 				var value = args[0].String()
 				var highest int = -1
@@ -151,8 +168,12 @@ func (l linker) link(structure api.Structure, sprintf func(string, ...any) strin
 				for i := 0; i < impl.Type().NumOut(); i++ {
 					results[i] = impl.Type().Out(i)
 				}
+				callArgs := args
+				if impl.Type().NumIn() == 2 {
+					callArgs = []reflect.Value{reflect.ValueOf(ctx), args[0]}
+				}
 				wrapper := reflect.MakeFunc(reflect.FuncOf(nil, results, false), func([]reflect.Value) []reflect.Value {
-					return impl.Call([]reflect.Value{args[0]})
+					return impl.Call(callArgs)
 				})
 				author := reflect.New(anyType).Elem()
 				author.Set(wrapper)

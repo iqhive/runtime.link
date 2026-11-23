@@ -6,6 +6,7 @@ import (
 	"math"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -166,6 +167,12 @@ func TestClaimedSliceLengthAllocatesNothing(t *testing.T) {
 	bridge := ffi.New()
 	function := bridge.NewFunction(func([]int64) {})
 	pargs := bridge.Function.Args(function)
+	if strconv.IntSize < 64 {
+		mustPanic(t, "a claimed length that doesn't fit the host's int", func() {
+			bridge.Structure.Encode.Int64(pargs, 1<<62)
+		})
+		return
+	}
 	bridge.Structure.Encode.Int64(pargs, 1<<62)
 	bridge.Structure.Encode.Int64(pargs, 1)
 }
@@ -239,7 +246,13 @@ func TestMadeValuesAreBounded(t *testing.T) {
 	mustPanic(t, "Slice.Make of 32MiB long", func() { bridge.Slice.Make(bridge.Type.Arg(fn, 0), 4<<20, 0) })
 	mustPanic(t, "Channel.Make of 32MiB", func() { bridge.Channel.Make(bridge.Type.Arg(fn, 1), 4<<20) })
 	mustPanic(t, "Pointer.New of 32MiB", func() { bridge.Pointer.New(bridge.Type.Arg(fn, 2)) })
-	// Values of no size take nothing however many there are.
+	// Values of no size take nothing however many there are that the host can name.
+	if strconv.IntSize < 64 {
+		mustPanic(t, "a zero-sized value whose length doesn't fit the host's int", func() {
+			bridge.Slice.Make(bridge.Type.Arg(fn, 3), math.MaxUint32, math.MaxUint32)
+		})
+		return
+	}
 	if made := bridge.Slice.Make(bridge.Type.Arg(fn, 3), math.MaxUint32, math.MaxUint32); bridge.Slice.Len(made) != math.MaxUint32 {
 		t.Errorf("Slice.Make of empty structs made %d", bridge.Slice.Len(made))
 	}

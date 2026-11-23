@@ -1,6 +1,7 @@
 package fmts_test
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"reflect"
@@ -193,5 +194,84 @@ func TestLinkLeavesBadFunctionInNamespaceUnlinked(t *testing.T) {
 	}
 	if err := fmts.API.Link(api.StructureOf(&Top), fmt.Sprintf, scan); err == nil {
 		t.Error("a function at the top was left nil with no error")
+	}
+}
+
+func TestParserUsesSeparatorOrder(t *testing.T) {
+	F := api.Import[struct {
+		api.Specification
+		Parser     func(string) any
+		ColonFirst func(string) (int, int, int, error) `fmts:"%v:%v/%v"`
+		SlashFirst func(string) (int, int, int, error) `fmts:"%v/%v:%v"`
+	}](fmts.API, fmt.Sprintf, fmt.Sscanf)
+	for _, input := range []string{"1:2/3", "1/2:3"} {
+		parser, ok := F.Parser(input).(func() (int, int, int, error))
+		if !ok {
+			t.Errorf("no parser for %q", input)
+			continue
+		}
+		if a, b, c, err := parser(); a != 1 || b != 2 || c != 3 || err != nil {
+			t.Errorf("parsed %q as %d %d %d, %v", input, a, b, c, err)
+		}
+	}
+}
+
+func TestParserSeparatesAffixesFromDelimiters(t *testing.T) {
+	F := api.Import[struct {
+		api.Specification
+		Parser  func(string) any
+		Bounded func(string) (int, int, error) `fmts:"/%v/%v/"`
+		Default func(string) (string, error)   `fmts:"%v"`
+	}](fmts.API, fmt.Sprintf, fmt.Sscanf)
+	parser, ok := F.Parser("/1/2/").(func() (int, int, error))
+	if !ok {
+		t.Fatal("no parser for /1/2/")
+	}
+	if a, b, err := parser(); a != 1 || b != 2 || err != nil {
+		t.Fatalf("parsed %d %d, %v", a, b, err)
+	}
+	if got := F.Parser("/1/2/3/"); got != nil {
+		t.Fatalf("selected %T with an extra delimiter", got)
+	}
+}
+
+func TestParserAcceptsContext(t *testing.T) {
+	var F struct {
+		api.Specification
+		Parser func(context.Context, string) any
+		Value  func(context.Context, string) (int, error) `fmts:"value=%v"`
+	}
+	if err := fmts.API.Link(api.StructureOf(&F), fmt.Sprintf, fmt.Sscanf); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := F.Value(t.Context(), "value=7"); err != nil || n != 7 {
+		t.Fatalf("direct parser returned %d, %v", n, err)
+	}
+	type key struct{}
+	ctx := context.WithValue(t.Context(), key{}, 42)
+	// The selected function must receive the selector's calling context.
+	F.Value = func(ctx context.Context, _ string) (int, error) { return ctx.Value(key{}).(int), nil }
+	parser, ok := F.Parser(ctx, "value=7").(func() (int, error))
+	if !ok {
+		t.Fatal("no parser for value=7")
+	}
+	if n, err := parser(); err != nil || n != 42 {
+		t.Fatalf("selected parser returned %d, %v", n, err)
+	}
+}
+
+func TestParserWithOverlappingDelimiterNames(t *testing.T) {
+	F := api.Import[struct {
+		api.Specification
+		Parser func(string) any
+		Mixed  func(string) (int, int, int, error) `fmts:"%v::%v:%v"`
+		Single func(string) (int, int, error)      `fmts:"%v:%v"`
+	}](fmts.API, fmt.Sprintf, fmt.Sscanf)
+	parser, ok := F.Parser("1::2:3").(func() (int, int, int, error))
+	if !ok {
+		t.Fatal("no parser for 1::2:3")
+	}
+	if a, b, c, err := parser(); a != 1 || b != 2 || c != 3 || err != nil {
+		t.Fatalf("parsed %d %d %d, %v", a, b, c, err)
 	}
 }

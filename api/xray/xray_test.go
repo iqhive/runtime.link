@@ -304,3 +304,41 @@ func TestNewWriterKeepsAnExistingWriter(t *testing.T) {
 		t.Errorf("the destination has %q, recorded %q", sink.String(), first.String())
 	}
 }
+
+func TestReaderReplaysPartialDataAndError(t *testing.T) {
+	failure := errors.New("interrupted")
+	source := &closeRecorder{Reader: io.MultiReader(strings.NewReader("partial"), iotest.ErrReader(failure))}
+	r := xray.NewReader(xray.NewContext(t.Context()), source)
+	var dst bytes.Buffer
+	if n, err := io.Copy(&dst, r); n != 7 || !errors.Is(err, failure) || dst.String() != "partial" {
+		t.Errorf("copied %q (%d bytes), error %v", dst.String(), n, err)
+	}
+	if got := r.String(); got != "partial" {
+		t.Errorf("recorded %q, want partial", got)
+	}
+	r.Close()
+	if source.closed != 1 {
+		t.Errorf("source closed %d times", source.closed)
+	}
+}
+
+func TestReaderBytesCannotChangeReplay(t *testing.T) {
+	r := xray.NewReader(xray.NewContext(t.Context()), strings.NewReader("body"))
+	r.Bytes()[0] = 'x'
+	b, err := io.ReadAll(r)
+	if err != nil || string(b) != "body" || r.String() != "body" {
+		t.Fatalf("read %q, recorded %q, error %v", b, r.String(), err)
+	}
+}
+
+func TestWriterBytesCannotChangeRecord(t *testing.T) {
+	var dst bytes.Buffer
+	w := xray.NewWriter(xray.NewContext(t.Context()), &dst)
+	if _, err := io.WriteString(w, "body"); err != nil {
+		t.Fatal(err)
+	}
+	w.Bytes()[0] = 'x'
+	if got := w.String(); got != dst.String() {
+		t.Fatalf("recorded %q, wrote %q", got, dst.String())
+	}
+}
