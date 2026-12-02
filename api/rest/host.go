@@ -1049,6 +1049,12 @@ func attach(auth api.Auth[*http.Request], yield func(string, http.Handler) bool,
 						i          = param.Index[0]
 						ref, deref reflect.Value
 					)
+					// A pointer argument is only allocated by decoding a body
+					// into it, so one a GET fills from its path and its
+					// query alone is still nil here: allocate it to scan into.
+					if fn.In(i).Kind() == reflect.Ptr && args[i].IsNil() {
+						args[i].Set(reflect.New(fn.In(i).Elem()))
+					}
 					if argumentIsDirect := len(param.Index) == 1; argumentIsDirect {
 						ref = args[i]
 
