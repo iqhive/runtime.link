@@ -40,7 +40,7 @@ func TestSwitch(t *testing.T) {
 func TestSwitchWireNumbers(t *testing.T) {
 	type State xyz.Switch[int32, struct {
 		Unknown State
-		Active  State `json:"ACTIVE" wire:"31"`
+		Active  State `wire:"31" json:"ACTIVE"`
 		Offer   State `wire:"1"`
 	}]
 	var States = xyz.AccessorFor(State.Values)
