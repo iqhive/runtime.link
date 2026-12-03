@@ -2,11 +2,9 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-// Package protowire parses and formats the raw wire encoding.
+// The raw wire encoding, adapted from google.golang.org/protobuf/encoding/protowire.
 // See https://protobuf.dev/programming-guides/encoding.
-//
-// For marshaling and unmarshaling entire protobuf messages,
-// use the [google.golang.org/protobuf/proto] package instead.
+
 package grpc
 
 import (
