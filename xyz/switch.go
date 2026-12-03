@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"strconv"
 )
 
 // Switch on the underlying Storage, which can be any one of the
@@ -109,6 +110,21 @@ func (v switchMethods[Storage, Values]) Values(internal) Values {
 	return values
 }
 
+// EnumNumber returns the number of the value's case: the number in its wire
+// tag, or else its position, counting from zero, as encoded in protobuf
+// enums. For numeric storage it is the value itself. It reports false for a
+// string that is not the name of a case.
+func (v switchMethods[Storage, Values]) EnumNumber() (int64, bool) {
+	return enumNumberOf(reflect.TypeFor[Values](), reflect.ValueOf(v.ram))
+}
+
+// SetEnumNumber sets the value to its case numbered n (see [EnumNumber]),
+// reporting whether it could, as string storage only holds the names of
+// cases.
+func (v *switchMethods[Storage, Values]) SetEnumNumber(n int64) bool {
+	return setEnumNumber(reflect.TypeFor[Values](), any(&v.ram), n)
+}
+
 func (v switchMethods[Storage, Values]) ValuesJSON() (oneof []json.RawMessage) {
 	return enumValuesJSON(reflect.TypeFor[Values]())
 }
@@ -120,6 +136,62 @@ func enumFieldName(field reflect.StructField) string {
 		name = field.Name
 	}
 	return name
+}
+
+// enumNumber returns the number of the i'th case of a switch: the number in
+// its wire tag, or else its position, counting from zero.
+func enumNumber(field reflect.StructField, i int) int64 {
+	if tag, ok := field.Tag.Lookup("wire"); ok {
+		if n, err := strconv.ParseInt(tag, 10, 64); err == nil {
+			return n
+		}
+	}
+	return int64(i)
+}
+
+// enumNumberOf returns the number of the case that value (the storage of a
+// switch) is, which for numeric storage is the value itself.
+func enumNumberOf(rtype reflect.Type, value reflect.Value) (int64, bool) {
+	switch value.Kind() {
+	case reflect.String:
+		for i := 0; i < rtype.NumField(); i++ {
+			if value.String() == enumFieldName(rtype.Field(i)) {
+				return enumNumber(rtype.Field(i), i), true
+			}
+		}
+		return 0, false
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return value.Int(), true
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return int64(value.Uint()), true
+	case reflect.Bool:
+		if value.Bool() {
+			return 1, true
+		}
+		return 0, true
+	}
+	return 0, false
+}
+
+// setEnumNumber sets the storage pointed to by ramPtr to the case numbered n,
+// reporting whether it could: string storage holds only the names of cases,
+// numeric storage holds any number, as protobuf enums do.
+func setEnumNumber(rtype reflect.Type, ramPtr any, n int64) bool {
+	if ptr, ok := ramPtr.(*string); ok {
+		for i := 0; i < rtype.NumField(); i++ {
+			if enumNumber(rtype.Field(i), i) == n {
+				*ptr = enumFieldName(rtype.Field(i))
+				return true
+			}
+		}
+		return false
+	}
+	switch ramPtr.(type) {
+	case *float32, *float64, *complex64, *complex128:
+		return false
+	}
+	setEnumOrdinal(ramPtr, int(n))
+	return true
 }
 
 // setEnumOrdinal writes the ordinal i into the storage pointed to by ramPtr,
@@ -170,7 +242,7 @@ func unmarshalEnumString(rtype reflect.Type, ramPtr any, data []byte) (bool, err
 	}
 	for i := 0; i < rtype.NumField(); i++ {
 		if s == enumFieldName(rtype.Field(i)) {
-			setEnumOrdinal(ramPtr, i)
+			setEnumOrdinal(ramPtr, int(enumNumber(rtype.Field(i), i)))
 			return true, nil
 		}
 	}
@@ -182,7 +254,7 @@ func unmarshalEnumString(rtype reflect.Type, ramPtr any, data []byte) (bool, err
 func unmarshalEnumName(rtype reflect.Type, ramPtr any, name string) bool {
 	for i := 0; i < rtype.NumField(); i++ {
 		if name == enumFieldName(rtype.Field(i)) {
-			setEnumOrdinal(ramPtr, i)
+			setEnumOrdinal(ramPtr, int(enumNumber(rtype.Field(i), i)))
 			return true
 		}
 	}
@@ -193,29 +265,30 @@ func unmarshalEnumName(rtype reflect.Type, ramPtr any, name string) bool {
 func marshalEnumText(rtype reflect.Type, value reflect.Value) ([]byte, error) {
 	for i := 0; i < rtype.NumField(); i++ {
 		name := enumFieldName(rtype.Field(i))
+		number := enumNumber(rtype.Field(i), i)
 		switch value.Kind() {
 		case reflect.String:
 			if value.String() == name {
 				return []byte(name), nil
 			}
 		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-			if value.Int() == int64(i) {
+			if value.Int() == number {
 				return []byte(name), nil
 			}
 		case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-			if value.Uint() == uint64(i) {
+			if value.Uint() == uint64(number) {
 				return []byte(name), nil
 			}
 		case reflect.Float32, reflect.Float64:
-			if value.Float() == float64(i) {
+			if value.Float() == float64(number) {
 				return []byte(name), nil
 			}
 		case reflect.Complex64, reflect.Complex128:
-			if value.Complex() == complex(float64(i), 0) {
+			if value.Complex() == complex(float64(number), 0) {
 				return []byte(name), nil
 			}
 		case reflect.Bool:
-			if value.Bool() == (i != 0) {
+			if value.Bool() == (number != 0) {
 				return []byte(name), nil
 			}
 		}
@@ -234,7 +307,7 @@ func populateEnumValues(rvalue reflect.Value) {
 		case *string:
 			*ptr = enumFieldName(field)
 		default:
-			setEnumOrdinal(ptr, i)
+			setEnumOrdinal(ptr, int(enumNumber(field, i)))
 		}
 	}
 }
