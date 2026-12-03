@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"runtime.link/api"
-	api_http "runtime.link/api/internal/http"
 )
 
 // API implements the [api.Linker] interface, linking the functions of an API
@@ -76,7 +75,7 @@ func newClient(headers map[string]string) *http.Client {
 		return &http.Client{Transport: transport}
 	}
 	return &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
-		return transport.RoundTrip(api_http.WithHeaders(r, headers))
+		return transport.RoundTrip(withHeaders(r, headers))
 	})}
 }
 
@@ -175,4 +174,23 @@ func contextStatus(ctx context.Context, status *Status) *Status {
 		return &Status{Code: Canceled, Message: err.Error(), err: err}
 	}
 	return status
+}
+
+// withHeaders returns a copy of req with the headers set, unless req is a
+// redirect that left the scheme and host it was first sent to, which must not
+// be handed the credentials the headers carry. The request itself is not
+// modified, as a RoundTripper must not.
+func withHeaders(req *http.Request, headers map[string]string) *http.Request {
+	first := req
+	for first.Response != nil && first.Response.Request != nil {
+		first = first.Response.Request
+	}
+	if first.URL.Scheme != req.URL.Scheme || !strings.EqualFold(first.URL.Host, req.URL.Host) {
+		return req
+	}
+	req = req.Clone(req.Context())
+	for name, value := range headers {
+		req.Header.Set(name, value)
+	}
+	return req
 }
