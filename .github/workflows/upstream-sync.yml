@@ -184,7 +184,7 @@ jobs:
       # Ends before the job does, so that a pass that takes too long fails
       # and its attempt is bundled, see the sync job.
       - name: Resolve and bug-scrub with Codex
-        uses: openai/codex-action@bdf19a4a223ec2549a3e2274a0cf61556bc07675 # v1
+        uses: openai/codex-action@306c6a196a99dcc6582530c396a19d2672d5e9ec # v1
         timeout-minutes: 50
         env:
           GOFLAGS: -mod=readonly
