@@ -157,6 +157,19 @@ func decodeValue(rvalue reflect.Value, typ wireType, b []byte, depth int) (int, 
 		}
 		return nil
 	}
+	if isEnumeration(rtype) && rvalue.CanAddr() && reflect.PointerTo(rtype).Implements(settableEnumerationType) {
+		if err := want(typeVarint); err != nil {
+			return 0, err
+		}
+		v, n := consumeVarint(b)
+		if n < 0 {
+			return 0, parseError(n)
+		}
+		// a number that is not one of the cases of a switch of names is
+		// dropped, as an unknown field is.
+		rvalue.Addr().Interface().(settableEnumeration).SetEnumNumber(int64(v))
+		return n, nil
+	}
 	switch rtype.Kind() {
 	case reflect.Bool, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64, reflect.Int,
 		reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uint:
@@ -293,7 +306,11 @@ func decodeSlice(rvalue reflect.Value, typ wireType, b []byte, depth int) (int, 
 		}
 	}
 	if typ == typeBytes {
-		if packed, ok := packedType(elem.Kind()); ok {
+		packed, ok := packedType(elem.Kind())
+		if isEnumeration(elem) {
+			packed, ok = typeVarint, true
+		}
+		if ok {
 			v, n := consumeBytes(b)
 			if n < 0 {
 				return 0, parseError(n)
