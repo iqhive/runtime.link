@@ -34,6 +34,26 @@ func TestSchemaFor_Enum(t *testing.T) {
 	}
 }
 
+// Ripeness is an integer runtime.link/xyz/enum type.
+type Ripeness int32
+
+var Ripenesses = enum.Register[Ripeness, struct {
+	Green Ripeness
+	Ripe  Ripeness `wire:"5"`
+}]()
+
+// TestSchemaFor_IntegerEnum verifies that an integer enum type produces an
+// integer schema whose Enum lists the registered numbers.
+func TestSchemaFor_IntegerEnum(t *testing.T) {
+	schema := schemaFor(nil, Ripeness(0))
+	if len(schema.Type) != 1 || schema.Type[0] != oas.Types.Integer {
+		t.Fatalf("expected integer type, got %v", schema.Type)
+	}
+	if len(schema.Enum) != 2 || string(schema.Enum[0]) != `0` || string(schema.Enum[1]) != `5` {
+		t.Errorf("unexpected enum values: %q", schema.Enum)
+	}
+}
+
 // Money is a named struct type; a field of this type produces a $ref to a
 // registered component.
 type Money struct {
