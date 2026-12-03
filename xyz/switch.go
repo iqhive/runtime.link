@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"reflect"
 	"strconv"
+	"strings"
 )
 
 // Switch on the underlying Storage, which can be any one of the
@@ -141,7 +142,7 @@ func enumFieldName(field reflect.StructField) string {
 // enumNumber returns the number of the i'th case of a switch: the number in
 // its wire tag, or else its position, counting from zero.
 func enumNumber(field reflect.StructField, i int) int64 {
-	if tag, ok := field.Tag.Lookup("wire"); ok {
+	if tag, ok := lookupWire(field.Tag); ok {
 		if n, err := strconv.ParseInt(tag, 10, 64); err == nil {
 			return n
 		}
@@ -322,4 +323,19 @@ func enumValuesJSON(rtype reflect.Type) (oneof []json.RawMessage) {
 		oneof = append(oneof, b)
 	}
 	return oneof
+}
+
+// lookupWire returns the value of the wire key of tag, reading it straight
+// from the start of the tag when it is the first key, as it is by convention,
+// before falling back to [reflect.StructTag.Lookup].
+func lookupWire(tag reflect.StructTag) (string, bool) {
+	const prefix = `wire:"`
+	if s := string(tag); strings.HasPrefix(s, prefix) {
+		if end := strings.IndexByte(s[len(prefix):], '"'); end >= 0 {
+			if value := s[len(prefix) : len(prefix)+end]; !strings.Contains(value, `\`) {
+				return value, true
+			}
+		}
+	}
+	return tag.Lookup("wire")
 }

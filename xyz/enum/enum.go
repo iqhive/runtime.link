@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"reflect"
 	"strconv"
+	"strings"
 	"sync"
 )
 
@@ -93,7 +94,7 @@ func Register[T Kind, Cases any]() Cases {
 			value.SetString(name)
 		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
 			n := int64(i)
-			if tag, ok := field.Tag.Lookup("wire"); ok {
+			if tag, ok := lookupWire(field.Tag); ok {
 				var err error
 				if n, err = strconv.ParseInt(tag, 10, 64); err != nil || value.OverflowInt(n) {
 					panic(fmt.Sprintf("enum.Register: %s.%s has an invalid wire tag %q", rtype, field.Name, tag))
@@ -102,7 +103,7 @@ func Register[T Kind, Cases any]() Cases {
 			value.SetInt(n)
 		case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
 			n := uint64(i)
-			if tag, ok := field.Tag.Lookup("wire"); ok {
+			if tag, ok := lookupWire(field.Tag); ok {
 				var err error
 				if n, err = strconv.ParseUint(tag, 10, 64); err != nil || value.OverflowUint(n) {
 					panic(fmt.Sprintf("enum.Register: %s.%s has an invalid wire tag %q", rtype, field.Name, tag))
@@ -174,4 +175,19 @@ func ValuesJSON(val any) []json.RawMessage {
 		return nil
 	}
 	return entry.(info).json
+}
+
+// lookupWire returns the value of the wire key of tag, reading it straight
+// from the start of the tag when it is the first key, as it is by convention,
+// before falling back to [reflect.StructTag.Lookup].
+func lookupWire(tag reflect.StructTag) (string, bool) {
+	const prefix = `wire:"`
+	if s := string(tag); strings.HasPrefix(s, prefix) {
+		if end := strings.IndexByte(s[len(prefix):], '"'); end >= 0 {
+			if value := s[len(prefix) : len(prefix)+end]; !strings.Contains(value, `\`) {
+				return value, true
+			}
+		}
+	}
+	return tag.Lookup("wire")
 }

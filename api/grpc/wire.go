@@ -50,7 +50,7 @@ func fieldsOf(t reflect.Type) ([]wireField, error) {
 		}
 	} else {
 		for i := range t.NumField() {
-			if t.Field(i).Tag.Get("wire") == "-" {
+			if v, _ := lookupWire(t.Field(i).Tag); v == "-" {
 				continue
 			}
 			wf.fields = append(wf.fields, wireField{num: wireNumber(i) + 1, index: []int{i}})
@@ -69,7 +69,7 @@ func fieldsOf(t reflect.Type) ([]wireField, error) {
 func hasWireTags(t reflect.Type) bool {
 	for i := range t.NumField() {
 		field := t.Field(i)
-		tag, ok := field.Tag.Lookup("wire")
+		tag, ok := lookupWire(field.Tag)
 		if ok && tag != "-" {
 			return true
 		}
@@ -83,7 +83,7 @@ func hasWireTags(t reflect.Type) bool {
 func taggedFields(t reflect.Type, index []int, fields []wireField) ([]wireField, error) {
 	for i := range t.NumField() {
 		field := t.Field(i)
-		tag, ok := field.Tag.Lookup("wire")
+		tag, ok := lookupWire(field.Tag)
 		if !ok {
 			if field.Anonymous && field.Type.Kind() == reflect.Struct {
 				var err error
@@ -120,4 +120,19 @@ func parseWireNumber(tag string) (wireNumber, error) {
 		return 0, fmt.Errorf("wire number %d is reserved for the protobuf implementation", num)
 	}
 	return num, nil
+}
+
+// lookupWire returns the value of the wire key of tag, reading it straight
+// from the start of the tag when it is the first key, as it is by convention,
+// before falling back to [reflect.StructTag.Lookup].
+func lookupWire(tag reflect.StructTag) (string, bool) {
+	const prefix = `wire:"`
+	if s := string(tag); strings.HasPrefix(s, prefix) {
+		if end := strings.IndexByte(s[len(prefix):], '"'); end >= 0 {
+			if value := s[len(prefix) : len(prefix)+end]; !strings.Contains(value, `\`) {
+				return value, true
+			}
+		}
+	}
+	return tag.Lookup("wire")
 }
