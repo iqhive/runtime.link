@@ -475,3 +475,13 @@ func TestThePagesEscapeWhatAnAppNames(t *testing.T) {
 		t.Error("the form no longer names where its scripts come from")
 	}
 }
+
+// TestAPIReferenceURL pins the example pages' "View in API Reference" link to
+// the Swagger UI itself, rather than the root, which whatever the API is
+// mounted beside may answer for a browser.
+func TestAPIReferenceURL(t *testing.T) {
+	got := apiReferenceURL(api.Function{Name: "Lookup", Path: []string{"Things"}})
+	if want := "../documentation#/Things/Lookup"; got != want {
+		t.Errorf("apiReferenceURL = %q, want %q", got, want)
+	}
+}
