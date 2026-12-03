@@ -10,7 +10,12 @@ import (
 	_ "unsafe"
 )
 
-// Encoder for the GRPC Protocol Buffers format
+// Encoder for the GRPC Protocol Buffers format.
+//
+// Struct fields are numbered by their position in the struct, starting at 1,
+// unless the struct uses `wire:"N"` tags, in which case each tagged field is
+// encoded with field number N and untagged fields are omitted (untagged
+// embedded structs have their fields promoted). `wire:"-"` omits a field.
 type Encoder struct {
 	w io.Writer
 }
@@ -75,9 +80,13 @@ func sizeof(n wireNumber, rvalue reflect.Value) (int, int) {
 		}
 		return sizeof(n, rvalue.Elem())
 	case reflect.Struct:
+		fields, err := fieldsOf(rtype)
+		if err != nil {
+			return -1, 0 // reported by encode.
+		}
 		var size int
-		for i := range rvalue.NumField() {
-			head, body := sizeof(wireNumber(i)+1, rvalue.Field(i))
+		for _, field := range fields {
+			head, body := sizeof(field.num, rvalue.FieldByIndex(field.index))
 			size += head + body
 		}
 		return sizeTag(n) + sizeVarint(uint64(size)), size
@@ -151,14 +160,18 @@ func (e *Encoder) encode(n wireNumber, rvalue reflect.Value) error {
 		}
 		return e.encode(n, rvalue.Elem())
 	case reflect.Struct:
+		fields, err := fieldsOf(rtype)
+		if err != nil {
+			return err
+		}
 		slice = appendTag(slice[:], n, typeBytes)
 		_, size := sizeof(n, rvalue)
 		slice = appendVarint(slice[:], uint64(size))
 		if _, err := write(e.w, slice); err != nil {
 			return err
 		}
-		for i := 0; i < rvalue.NumField(); i++ {
-			if err := e.encode(wireNumber(i)+1, rvalue.Field(i)); err != nil {
+		for _, field := range fields {
+			if err := e.encode(field.num, rvalue.FieldByIndex(field.index)); err != nil {
 				return err
 			}
 		}
