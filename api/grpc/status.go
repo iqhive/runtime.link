@@ -148,6 +148,11 @@ type Status struct {
 	Code    Code
 	Message string
 
+	// Details is the serialized google.rpc.Status sent with the status in
+	// the grpc-status-details-bin header, if any, which carries the
+	// error details of the server's gRPC implementation.
+	Details []byte
+
 	err error // the transport failure behind the status, if any.
 }
 
@@ -164,7 +169,20 @@ func (s *Status) StatusGRPC() int { return int(s.Code) }
 // StatusHTTP returns the HTTP status that corresponds to the code.
 func (s *Status) StatusHTTP() int { return s.Code.StatusHTTP() }
 
+// StatusDetailsGRPC returns the serialized google.rpc.Status of the call.
+func (s *Status) StatusDetailsGRPC() []byte { return s.Details }
+
 func (s *Status) Unwrap() error { return s.err }
+
+// detailsOf returns the serialized google.rpc.Status an error provides with
+// a StatusDetailsGRPC() []byte method, to send in grpc-status-details-bin.
+func detailsOf(err error) []byte {
+	var details interface{ StatusDetailsGRPC() []byte }
+	if errors.As(err, &details) {
+		return details.StatusDetailsGRPC()
+	}
+	return nil
+}
 
 // statusOf returns the status a server answers err with. An error can choose
 // its code with a StatusGRPC() int method, or by matching a [api.Scenario]

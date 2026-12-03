@@ -3,6 +3,7 @@ package grpc
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"io"
 	"net/http"
@@ -149,7 +150,12 @@ func statusIn(header http.Header) *Status {
 	if err != nil {
 		return &Status{Code: Unknown, Message: "invalid grpc-status " + strconv.Quote(value)}
 	}
-	return &Status{Code: Code(code), Message: decodeStatusMessage(header.Get("Grpc-Message"))}
+	status := &Status{Code: Code(code), Message: decodeStatusMessage(header.Get("Grpc-Message"))}
+	if details := header.Get("Grpc-Status-Details-Bin"); details != "" {
+		// binary headers may be sent with or without padding.
+		status.Details, _ = base64.RawStdEncoding.DecodeString(strings.TrimRight(details, "="))
+	}
+	return status
 }
 
 // err0 returns the status as an error, nil if it is OK.

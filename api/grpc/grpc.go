@@ -31,7 +31,9 @@
 // choose its code with a StatusGRPC() int method, or by matching an
 // [api.Scenario] with a grpc tag (a code number, or a name like NOT_FOUND),
 // otherwise the code is derived from its HTTP status (see [Code.StatusHTTP]).
-// Calls that fail return a [*Status].
+// An error with a StatusDetailsGRPC() []byte method is also sent with the
+// serialized google.rpc.Status it returns, as other gRPC implementations send
+// their error details. Calls that fail return a [*Status], with those details.
 //
 // Only unary methods are supported, functions that send or receive channels
 // or iterators cannot yet be served or called over gRPC.

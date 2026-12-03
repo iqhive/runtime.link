@@ -1,6 +1,7 @@
 package grpc_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net/http"
@@ -54,6 +55,12 @@ func (exhausted) Error() string   { return "slow down" }
 func (exhausted) StatusGRPC() int { return int(grpc.ResourceExhausted) }
 func (exhausted) StatusHTTP() int { return 400 }
 
+type detailed struct{}
+
+func (detailed) Error() string             { return "with details" }
+func (detailed) StatusGRPC() int           { return int(grpc.NotFound) }
+func (detailed) StatusDetailsGRPC() []byte { return []byte{0x08, 0x05, 0x00, 0xff} }
+
 func implementation(t *testing.T) Voicemail {
 	var impl Voicemail
 	impl.Find = func(ctx context.Context, s Subscriber) (Subscriber, error) {
@@ -91,6 +98,8 @@ func implementation(t *testing.T) Voicemail {
 			return exhausted{}
 		case "denied":
 			return api.ErrAccessDenied
+		case "detailed":
+			return detailed{}
 		}
 		return errors.New(kind)
 	}
@@ -188,6 +197,15 @@ func TestTransportErrors(t *testing.T) {
 		if code := codeOf(t, client.Fail(ctx, kind)); code != want {
 			t.Errorf("%s: got %v, want %v", kind, code, want)
 		}
+	}
+
+	err = client.Fail(ctx, "detailed")
+	var status *grpc.Status
+	if !errors.As(err, &status) || status.Code != grpc.NotFound || !bytes.Equal(status.Details, []byte{0x08, 0x05, 0x00, 0xff}) {
+		t.Fatalf("details: %#v", err)
+	}
+	if code := codeOf(t, client.Fail(ctx, "other")); code != grpc.Unknown {
+		t.Fatalf("no details: %v", code)
 	}
 
 	timeout, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
