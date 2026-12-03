@@ -66,6 +66,9 @@ func sizeof(n wireNumber, rvalue reflect.Value) (int, int) {
 		}
 		return sizeTag(n) + sizeVarint(uint64(size)), size
 	case reflect.Slice:
+		if rtype.Elem().Kind() == reflect.Uint8 {
+			return sizeTag(n) + sizeVarint(uint64(rvalue.Len())), rvalue.Len()
+		}
 		var size int
 		for i := 0; i < rvalue.Len(); i++ {
 			head, body := sizeof(n, rvalue.Index(i))
@@ -146,6 +149,15 @@ func (e *Encoder) encode(n wireNumber, rvalue reflect.Value) error {
 		}
 		return nil
 	case reflect.Slice:
+		if rtype.Elem().Kind() == reflect.Uint8 {
+			slice = appendTag(slice[:], n, typeBytes)
+			slice = appendVarint(slice[:], uint64(rvalue.Len()))
+			if _, err := write(e.w, slice); err != nil {
+				return err
+			}
+			_, err := write(e.w, rvalue.Bytes())
+			return err
+		}
 		for i := 0; i < rvalue.Len(); i++ {
 			if err := e.encode(n, rvalue.Index(i)); err != nil {
 				return err
@@ -214,18 +226,22 @@ func sizeof_map(n wireNumber, rvalue reflect.Value) (int, int) {
 	for iter.Next() {
 		key.SetIterKey(iter)
 		val.SetIterValue(iter)
-		keyHead, keyBody := sizeof(1, key)
-		valHead, valBody := sizeof(2, val)
-		size += keyHead + keyBody + valHead + valBody
+		entry := sizeof_entry(key, val)
+		size += sizeTag(n) + sizeVarint(uint64(entry)) + entry
 	}
-	return sizeTag(n) + sizeVarint(uint64(size)), size
+	return 0, size // each entry is a separately tagged message.
+}
+
+// sizeof_entry returns the size of the message holding a map entry.
+func sizeof_entry(key, val reflect.Value) int {
+	keyHead, keyBody := sizeof(1, key)
+	valHead, valBody := sizeof(2, val)
+	return keyHead + keyBody + valHead + valBody
 }
 
 func encode_map(e *Encoder, n wireNumber, rvalue reflect.Value) error {
 	var stack [16]byte
 	var slice = stack[0:0:cap(stack)]
-	_, size := sizeof_map(n, rvalue)
-	size /= rvalue.Len()
 	iter := rvalue.MapRange()
 	var keyBuf, valBuf [3]uintptr
 	var key, val reflect.Value
@@ -244,7 +260,7 @@ func encode_map(e *Encoder, n wireNumber, rvalue reflect.Value) error {
 		val.SetIterValue(iter)
 		slice = stack[0:0:cap(stack)]
 		slice = appendTag(slice[:], n, typeBytes)
-		slice = appendVarint(slice[:], uint64(size))
+		slice = appendVarint(slice[:], uint64(sizeof_entry(key, val)))
 		if _, err := write(e.w, slice); err != nil {
 			return err
 		}
