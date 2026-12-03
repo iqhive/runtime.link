@@ -339,3 +339,50 @@ func TestTransportInvalidAPIs(t *testing.T) {
 		})
 	}
 }
+
+// Failure is an error type that an API registers, which is encoded in, and
+// decoded from, the details of a status.
+type Failure struct {
+	Code   int
+	Reason string
+}
+
+func (f Failure) Error() string             { return f.Reason }
+func (f Failure) StatusGRPC() int           { return f.Code }
+func (f Failure) StatusDetailsGRPC() []byte { return []byte(f.Reason) }
+
+func (f *Failure) UnmarshalStatusGRPC(code int, message string, details []byte) error {
+	if len(details) == 0 {
+		return errors.New("no details")
+	}
+	f.Code, f.Reason = code, string(details)
+	return nil
+}
+
+type Failing struct {
+	api.Specification `grpc:"failing.Failing"`
+	api.Register[error, Failure]
+
+	Fail func(context.Context, string) error `grpc:"Fail"`
+}
+
+func TestTransportDecodesRegisteredErrors(t *testing.T) {
+	url := serve(t, nil, &Failing{Fail: func(ctx context.Context, reason string) error {
+		if reason == "" {
+			return errors.New("no reason") // answered without details.
+		}
+		return Failure{Code: int(grpc.FailedPrecondition), Reason: reason}
+	}})
+	client := api.Import[Failing](grpc.API, url, nil)
+	err := client.Fail(context.Background(), "out of credit")
+	var failure Failure
+	if !errors.As(err, &failure) {
+		t.Fatalf("expected a Failure, got %T %v", err, err)
+	}
+	if failure.Code != int(grpc.FailedPrecondition) || failure.Reason != "out of credit" {
+		t.Errorf("got %+v", failure)
+	}
+	if code := codeOf(t, client.Fail(context.Background(), "")); code != grpc.Unknown {
+		t.Errorf("a status without details should be returned as it is, got %v", code)
+	}
+}

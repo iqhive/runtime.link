@@ -22,6 +22,15 @@ import (
 // host is empty, the API's grpc host tag is used. If the client is nil, a
 // client is used that supports HTTP/2 both with and without TLS (see
 // [Header]).
+//
+// Calls fail with a [*Status], unless the API registers an error type (with
+// api.Register[error, T]) that a pointer to which has the method
+//
+//	UnmarshalStatusGRPC(code int, message string, details []byte) error
+//
+// in which case a status that the server answers with is decoded into a T,
+// which the call fails with (a status that T fails to decode is returned as
+// it is).
 var API api.Linker[string, *http.Client] = linker{}
 
 type linker struct{}
@@ -42,15 +51,46 @@ func (linker) Link(structure api.Structure, host string, client *http.Client) er
 	if client == nil {
 		client = defaultClient
 	}
+	decode := errorDecoderFor(structure)
 	for _, m := range methods {
 		m.fn.Make(func(ctx context.Context, args []reflect.Value) ([]reflect.Value, error) {
 			if host == "" {
 				return nil, &Status{Code: Unavailable, Message: "no host to call " + m.path + " on"}
 			}
-			return m.call(ctx, client, host, args)
+			return m.call(ctx, client, host, args, decode)
 		})
 	}
 	return nil
+}
+
+// statusDecoder is an error type that can be decoded from a gRPC status.
+type statusDecoder interface {
+	UnmarshalStatusGRPC(code int, message string, details []byte) error
+}
+
+var (
+	errType           = reflect.TypeFor[error]()
+	statusDecoderType = reflect.TypeFor[statusDecoder]()
+)
+
+// errorDecoderFor returns a function that decodes a status that a server
+// answers a call with into the error type the API registers (with
+// api.Register[error, T]), if it registers one, and a pointer to it has an
+// UnmarshalStatusGRPC method, as the rest linker decodes an error body into
+// it. A status that the type cannot decode is returned as it is.
+func errorDecoderFor(structure api.Structure) func(*Status) error {
+	types := structure.Instances[errType]
+	if len(types) != 1 || !types[0].Implements(errType) || !reflect.PointerTo(types[0]).Implements(statusDecoderType) {
+		return func(status *Status) error { return status }
+	}
+	rtype := types[0]
+	return func(status *Status) error {
+		ptr := reflect.New(rtype)
+		if ptr.Interface().(statusDecoder).UnmarshalStatusGRPC(int(status.Code), status.Message, status.Details) != nil {
+			return status
+		}
+		return ptr.Elem().Interface().(error)
+	}
 }
 
 var defaultClient = newClient(nil)
@@ -79,7 +119,7 @@ func newClient(headers map[string]string) *http.Client {
 	})}
 }
 
-func (m method) call(ctx context.Context, client *http.Client, host string, args []reflect.Value) ([]reflect.Value, error) {
+func (m method) call(ctx context.Context, client *http.Client, host string, args []reflect.Value, decode func(*Status) error) ([]reflect.Value, error) {
 	body, err := m.request.encode(args)
 	if err != nil {
 		return nil, &Status{Code: Internal, Message: "encoding request: " + err.Error(), err: err}
@@ -110,8 +150,8 @@ func (m method) call(ctx context.Context, client *http.Client, host string, args
 		return nil, &Status{Code: Unknown, Message: "unexpected content type " + strconv.Quote(resp.Header.Get("Content-Type"))}
 	}
 	if status := statusIn(resp.Header); status != nil { // trailers-only.
-		if err := status.err0(); err != nil {
-			return nil, err
+		if status.Code != OK {
+			return nil, decode(status)
 		}
 		return nil, &Status{Code: Internal, Message: "missing response message"}
 	}
@@ -126,8 +166,8 @@ func (m method) call(ctx context.Context, client *http.Client, host string, args
 	if status == nil {
 		return nil, &Status{Code: Internal, Message: "response ended without a grpc-status"}
 	}
-	if err := status.err0(); err != nil {
-		return nil, err
+	if status.Code != OK {
+		return nil, decode(status)
 	}
 	if msg == nil {
 		return nil, &Status{Code: Internal, Message: "missing response message"}
@@ -155,14 +195,6 @@ func statusIn(header http.Header) *Status {
 		status.Details, _ = base64.RawStdEncoding.DecodeString(strings.TrimRight(details, "="))
 	}
 	return status
-}
-
-// err0 returns the status as an error, nil if it is OK.
-func (s *Status) err0() error {
-	if s.Code == OK {
-		return nil
-	}
-	return s
 }
 
 // contextStatus reports a failure caused by the context ending as such.
