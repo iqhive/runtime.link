@@ -2,6 +2,7 @@ package grpc
 
 import (
 	"bytes"
+	"reflect"
 	"testing"
 )
 
@@ -38,5 +39,26 @@ func TestEncoderOmitsUnexportedFields(t *testing.T) {
 				t.Fatalf("encoded % x; want % x", buf.Bytes(), tc.want)
 			}
 		})
+	}
+}
+
+// A struct argument of a function served or called over gRPC is its request
+// message, which leaves out unexported fields as the Encoder does.
+func TestRequestOmitsUnexportedFields(t *testing.T) {
+	type request struct {
+		Before string
+		secret string
+		After  string
+	}
+	m, err := newMessage([]reflect.Type{reflect.TypeFor[request]()}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := m.encode([]reflect.Value{reflect.ValueOf(request{Before: "a", secret: "private-password", After: "z"})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []byte{0x0a, 1, 'a', 0x1a, 1, 'z'}; !bytes.Equal(got, want) {
+		t.Fatalf("encoded % x; want % x", got, want)
 	}
 }

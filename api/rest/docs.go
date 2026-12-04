@@ -915,9 +915,14 @@ func (b schemaBuilder) schemaFor(reg oas.Registry, val any) *oas.Schema {
 	}); ok {
 		schema.Enum = jtype.ValuesJSON()
 	} else if enum.Is(reflect.Zero(rtype).Interface()) {
-		// github.com/iqhive/runtime.link/xyz/enum types are plain named string types with no
-		// ValuesJSON method; their values live in the enum registry.
-		schema.Type = []oas.Type{oas.Types.String}
+		// github.com/iqhive/runtime.link/xyz/enum types are plain named string or integer
+		// types with no ValuesJSON method; their values live in the enum
+		// registry.
+		if rtype.Kind() == reflect.String {
+			schema.Type = []oas.Type{oas.Types.String}
+		} else {
+			schema.Type = []oas.Type{oas.Types.Integer}
+		}
 		schema.Enum = enum.ValuesJSON(reflect.Zero(rtype).Interface())
 	} else if rtype.Implements(reflect.TypeFor[encoding.TextMarshaler]()) && !rtype.Implements(reflect.TypeFor[json.Marshaler]()) {
 		if rtype == reflect.TypeOf(netip.Addr{}) {

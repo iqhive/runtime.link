@@ -139,7 +139,7 @@ func TestEncodeAcceptsDeepAndSharedValues(t *testing.T) {
 	}
 }
 
-func refused(t *testing.T, name string, value any) {
+func checkRefused(t *testing.T, name string, value any) {
 	t.Helper()
 	var buf bytes.Buffer
 	err := grpc.NewEncoder(&buf).Encode(value)
@@ -173,7 +173,7 @@ func TestEncodeRefusesListsOfListsAndOfMaps(t *testing.T) {
 		"in an element of an array":   [1][][]int{{{1}, {2}}},
 		"in a message that is listed": []struct{ Rows [][]int }{{[][]int{{1}}}},
 	} {
-		refused(t, name, value)
+		checkRefused(t, name, value)
 	}
 }
 
@@ -201,7 +201,7 @@ func TestEncodeRefusesNilElementsOfAList(t *testing.T) {
 		"nil pointer to a list":        []*[]byte{nil},
 		"nil pointer to bytes, in any": []any{(*[]byte)(nil)},
 	} {
-		refused(t, name, value)
+		checkRefused(t, name, value)
 	}
 }
 
