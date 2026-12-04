@@ -147,18 +147,18 @@ func (s slot) field(values []reflect.Value) reflect.Value {
 }
 
 func (m message) encode(values []reflect.Value) ([]byte, error) {
-	var buf strings.Builder
-	enc := NewEncoder(&buf)
+	b := make([]byte, 0, 64)
 	for _, slot := range m.slots {
 		value := slot.field(values)
 		if !value.IsValid() {
 			continue
 		}
-		if err := enc.encode(slot.num, value); err != nil {
+		var err error
+		if b, err = codecOf(value.Type()).append(b, slot.num, value); err != nil {
 			return nil, err
 		}
 	}
-	return []byte(buf.String()), nil
+	return b, nil
 }
 
 func (m message) decode(data []byte, values []reflect.Value) error {
