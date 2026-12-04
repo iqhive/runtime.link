@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Merges github.com/quaadgras/runtime.link main into this fork through the
+# Merges github.com/quaadgras/runtime.link release into this fork through the
 # qqmerge branch, then fast-forwards main to it.
 #
 # .github/workflows/upstream-sync.yml runs this from a copy in $RUNNER_TEMP, so
@@ -37,13 +37,13 @@
 # for the rest of its job, and go test stalls there.
 #
 # With TEST_BRANCH set, it merges that branch of origin instead of
-# quaadgras/main and the push job doesn't run, leaving the result in
+# quaadgras/release and the push job doesn't run, leaving the result in
 # $RUNNER_TEMP.
 set -euo pipefail
 
 UPSTREAM_URL=${UPSTREAM_URL:-https://github.com/quaadgras/runtime.link.git}
 MODULE=github.com/iqhive/runtime.link
-SRC=quaadgras/main
+SRC=quaadgras/release
 [ -z "${TEST_BRANCH:-}" ] || SRC=origin/$TEST_BRANCH
 HERE=$(cd "$(dirname "$0")" && pwd)
 TMP=${RUNNER_TEMP:?}
@@ -252,7 +252,7 @@ fetch_upstream() {
 		return
 	fi
 	git remote add quaadgras "$UPSTREAM_URL" 2>/dev/null || git remote set-url quaadgras "$UPSTREAM_URL"
-	git fetch -q --no-tags quaadgras main
+	git fetch -q --no-tags quaadgras release
 }
 
 # begin_merge leaves the merge of <upstream> in progress on qqmerge, and
@@ -301,7 +301,7 @@ prepare() {
 		return
 	fi
 	if [ "${GITHUB_EVENT_NAME:-}" = schedule ] && [ "$(last_attempt)" = "$up" ]; then
-		say "The last attempt to merge quaadgras/main ${up:0:7} failed (see branch qqmerge-failed) and upstream hasn't moved since. Run the workflow manually to retry."
+		say "The last attempt to merge quaadgras/release ${up:0:7} failed (see branch qqmerge-failed) and upstream hasn't moved since. Run the workflow manually to retry."
 		out pending false
 		return
 	fi
@@ -492,7 +492,7 @@ note_unsaved() {
 	local up=$1 note
 	identity
 	note=$(git commit-tree "$MAIN^{tree}" -p "$MAIN" \
-		-m "The attempt to merge quaadgras/main ${up:0:7} couldn't be saved here" \
+		-m "The attempt to merge quaadgras/release ${up:0:7} couldn't be saved here" \
 		-m "The push of it was refused. Its bundle is in the merge-result artifact of ${RUN_URL:-the upstream-sync workflow run}." \
 		-m "Upstream-Commit: $up")
 	push --force origin "$note:refs/heads/qqmerge-failed" ||
@@ -513,7 +513,7 @@ hold_for_review() {
 		where="It couldn't be saved to qqmerge-failed; its bundle is in this run's merge-result artifact."
 		note_unsaved "$up"
 	fi
-	say "The merge of quaadgras/main ${up:0:7} changes .github, so it was not pushed to main or qqmerge: a person must review it. $where"
+	say "The merge of quaadgras/release ${up:0:7} changes .github, so it was not pushed to main or qqmerge: a person must review it. $where"
 	echo "::error::The merge changes .github and must be reviewed by a person before it goes to main. $where"
 	exit 1
 }
@@ -542,7 +542,7 @@ finalize() {
 		push origin :refs/heads/qqmerge-failed || true
 	fi
 
-	say "Merged quaadgras/main ${up:0:7} into qqmerge and main."
+	say "Merged quaadgras/release ${up:0:7} into qqmerge and main."
 	report "$MERGED" "$MERGE_RESULT/codex-summary.md"
 }
 
@@ -574,11 +574,11 @@ save_failed() {
 	up=$(git rev-parse --verify "$FAILED^2")
 	if ! push --force origin "$FAILED:$FAILED"; then
 		note_unsaved "$up"
-		say "Couldn't merge quaadgras/main ${up:0:7} automatically. The attempt couldn't be saved to qqmerge-failed; its bundle is in this run's merge-result artifact."
+		say "Couldn't merge quaadgras/release ${up:0:7} automatically. The attempt couldn't be saved to qqmerge-failed; its bundle is in this run's merge-result artifact."
 		echo "::error::The failed attempt couldn't be pushed to qqmerge-failed; its bundle is in this run's merge-result artifact."
 		exit 1
 	fi
-	say "Couldn't merge quaadgras/main ${up:0:7} automatically. The attempt is on branch qqmerge-failed."
+	say "Couldn't merge quaadgras/release ${up:0:7} automatically. The attempt is on branch qqmerge-failed."
 }
 
 case "${1:-}" in

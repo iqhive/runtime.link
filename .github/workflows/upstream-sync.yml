@@ -1,6 +1,6 @@
 name: Upstream sync
 
-# Once a day, merges github.com/quaadgras/runtime.link main into qqmerge and
+# Once a day, merges github.com/quaadgras/runtime.link release into qqmerge and
 # fast-forwards main to it. A clean merge that passes the CI checks goes
 # straight in. If the merge conflicts, or merges cleanly but fails the checks,
 # Codex resolves it and bug-scrubs the new upstream code in the same pass, and
@@ -40,7 +40,7 @@ on:
         type: boolean
         default: false
       test_branch:
-        description: 'Testing: merge this branch of this repo instead of quaadgras/main, and push nothing'
+        description: 'Testing: merge this branch of this repo instead of quaadgras/release, and push nothing'
         type: string
         default: ''
 
@@ -81,7 +81,7 @@ jobs:
       # attempt for the push job to save. A job that runs out of time is
       # cancelled, and leaves nothing: the next scheduled run would start the
       # same merge again. So the step that can take long ends before the job.
-      - name: Merge quaadgras/main into qqmerge
+      - name: Merge quaadgras/release into qqmerge
         id: sync
         timeout-minutes: 50
         env:
@@ -175,7 +175,7 @@ jobs:
           name: codex-input
           path: ${{ runner.temp }}/codex-input
 
-      - name: Merge quaadgras/main into qqmerge again
+      - name: Merge quaadgras/release into qqmerge again
         id: merge
         env:
           FORCE_CODEX: ${{ inputs.codex || false }}

@@ -646,6 +646,8 @@ func syncRepo(t *testing.T) (fork string, env []string) {
 
 	fork = filepath.Join(dir, "fork")
 	git(t, dir, "clone", "-q", upstream, fork)
+	// Upstream renamed its main branch release, after the fork was made.
+	git(t, upstream, "branch", "-m", "release")
 	writeFile(t, filepath.Join(fork, "api", "wasm", "keep.go"), formattedGo)
 	git(t, fork, "add", "-A")
 	git(t, fork, "commit", "-q", "-m", "fork")
@@ -686,7 +688,7 @@ checks() { echo checks failed; return 1; }
 // afterPrepare sets what the workflow passes on from the outputs of prepare
 // or remerge to the later steps of the same job.
 const afterPrepare = `
-UPSTREAM=$(git rev-parse quaadgras/main)
+UPSTREAM=$(git rev-parse quaadgras/release)
 BASE=$(git merge-base HEAD "$UPSTREAM")
 `
 
@@ -1148,7 +1150,7 @@ func TestSyncPushesACleanMergeFromTheJobWithTheToken(t *testing.T) {
 		t.Fatalf("the sync job, which has no token, pushed:\n%s", after)
 	}
 	merged := git(t, fork, "rev-parse", "qqmerge")
-	upstream := git(t, fork, "rev-parse", "quaadgras/main")
+	upstream := git(t, fork, "rev-parse", "quaadgras/release")
 
 	dir, pushEnv, out, err := pushJob(t, origin, envValue(t, env, "RUNNER_TEMP"), "finalize", "merged.bundle")
 	if err != nil {
@@ -1160,7 +1162,7 @@ func TestSyncPushesACleanMergeFromTheJobWithTheToken(t *testing.T) {
 	if parents := git(t, origin, "rev-list", "--parents", "-n1", "main"); parents != merged+" "+main+" "+upstream {
 		t.Errorf("main is %s, want a merge of upstream %s into %s", parents, upstream, main)
 	}
-	if summary := readFile(t, envValue(t, pushEnv, "GITHUB_STEP_SUMMARY")); !strings.Contains(summary, "Merged quaadgras/main "+upstream[:7]+" into qqmerge and main.") {
+	if summary := readFile(t, envValue(t, pushEnv, "GITHUB_STEP_SUMMARY")); !strings.Contains(summary, "Merged quaadgras/release "+upstream[:7]+" into qqmerge and main.") {
 		t.Errorf("the summary doesn't name the upstream commit:\n%s", summary)
 	}
 	ranNoMergedCode(t, dir, pushEnv, main)
@@ -1177,7 +1179,7 @@ func TestSyncPushesWhatTheVerifyJobChecked(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(envValue(t, env, "RUNNER_TEMP"), "merged.bundle")); err == nil {
 		t.Fatal("the sync job bundled a merge that Codex has yet to see")
 	}
-	upstream := git(t, fork, "rev-parse", "quaadgras/main")
+	upstream := git(t, fork, "rev-parse", "quaadgras/release")
 
 	const codex = "echo 'var Z = 3' >>code.go\necho 'What Codex did.' >\"$RUNNER_TEMP/codex-summary.md\"\n"
 	codexDir, codexEnv, out, err := codexJob(t, origin, append(env, "FORCE_CODEX=true"), plainMerge, codex, "package_result\n")
@@ -1333,11 +1335,11 @@ func TestRemergeStopsWhenMainAlreadyHasUpstream(t *testing.T) {
 	origin := pushableOrigin(t, fork)
 	syncJobAsksForCodex(t, fork, append(env, "FORCE_CODEX=true"), plainMerge)
 	other, _ := nextJob(t, origin)
-	git(t, other, "pull", "-q", "--no-rebase", "--no-edit", envValue(t, env, "UPSTREAM_URL"), "main")
+	git(t, other, "pull", "-q", "--no-rebase", "--no-edit", envValue(t, env, "UPSTREAM_URL"), "release")
 	git(t, other, "push", "-q", "origin", "main")
 
 	_, codexEnv, out, err := codexJob(t, origin, env, plainMerge, "", "")
-	if err == nil || !strings.Contains(out, "main already has quaadgras/main") {
+	if err == nil || !strings.Contains(out, "main already has quaadgras/release") {
 		t.Fatalf("remerge went on with nothing to merge: %v\n%s", err, out)
 	}
 	if _, err := os.Stat(filepath.Join(envValue(t, codexEnv, "RUNNER_TEMP"), "codex-prompt.md")); err == nil {
@@ -1375,7 +1377,7 @@ func TestSyncSavesAFailedAttemptFromTheJobWithTheToken(t *testing.T) {
 		if out, err := bashE(t, fork, syncFunctions(t)+plainMerge+offline+"prepare\n", env...); err == nil {
 			t.Fatalf("prepare went on after go mod tidy failed:\n%s", out)
 		}
-		upstream := git(t, fork, "rev-parse", "quaadgras/main")
+		upstream := git(t, fork, "rev-parse", "quaadgras/release")
 		out, err := bashE(t, fork, syncFunctions(t)+plainMerge+"package_failed\n", append(env, "UPSTREAM="+upstream)...)
 		if err != nil {
 			t.Fatalf("the sync job couldn't bundle its attempt: %v\n%s", err, out)
@@ -1385,7 +1387,7 @@ func TestSyncSavesAFailedAttemptFromTheJobWithTheToken(t *testing.T) {
 		}
 		failed := git(t, fork, "rev-parse", "HEAD")
 		saved(t, origin, envValue(t, env, "RUNNER_TEMP"), main, failed, upstream)
-		if subject := git(t, origin, "log", "-n1", "--format=%s", "qqmerge-failed"); !strings.HasPrefix(subject, "WIP: failed merge of quaadgras/main "+upstream[:7]) {
+		if subject := git(t, origin, "log", "-n1", "--format=%s", "qqmerge-failed"); !strings.HasPrefix(subject, "WIP: failed merge of quaadgras/release "+upstream[:7]) {
 			t.Errorf("qqmerge-failed's commit is %q", subject)
 		}
 	})
@@ -1395,7 +1397,7 @@ func TestSyncSavesAFailedAttemptFromTheJobWithTheToken(t *testing.T) {
 		fork, env, origin := conflictingFork(t)
 		main := git(t, fork, "rev-parse", "main")
 		syncJobAsksForCodex(t, fork, env, plainMerge)
-		upstream := git(t, fork, "rev-parse", "quaadgras/main")
+		upstream := git(t, fork, "rev-parse", "quaadgras/release")
 		dir, codexEnv, out, err := codexJob(t, origin, env, plainMerge, "", "package_failed\n")
 		if err != nil {
 			t.Fatalf("the codex job couldn't bundle its attempt: %v\n%s", err, out)
@@ -1416,7 +1418,7 @@ func TestSyncSavesAFailedAttemptFromTheJobWithTheToken(t *testing.T) {
 		main := git(t, fork, "rev-parse", "main")
 		forced := append(env, "FORCE_CODEX=true")
 		syncJobAsksForCodex(t, fork, forced, plainMerge)
-		upstream := git(t, fork, "rev-parse", "quaadgras/main")
+		upstream := git(t, fork, "rev-parse", "quaadgras/release")
 		_, codexEnv, out, err := codexJob(t, origin, forced, plainMerge, "", "package_result\n")
 		if err != nil {
 			t.Fatalf("the codex job failed: %v\n%s", err, out)
@@ -1507,7 +1509,7 @@ git bundle create "$RUNNER_TEMP/merged.bundle" qqmerge ^main
 				t.Fatalf("the sync job failed: %v\n%s", err, out)
 			}
 			merged := git(t, fork, "rev-parse", "qqmerge")
-			upstream := git(t, fork, "rev-parse", "quaadgras/main")
+			upstream := git(t, fork, "rev-parse", "quaadgras/release")
 			if got, _ := command(t, fork, nil, "git", "rev-parse", "-q", "--verify", "qqmerge:.github").Output(); strings.TrimSpace(string(got)) == github {
 				t.Fatalf("the test's merge has the same .github as main")
 			}
@@ -1708,7 +1710,7 @@ func TestSyncTestRunLeavesAPatchAndNoBundle(t *testing.T) {
 	fork, env := syncRepo(t)
 	origin := pushableOrigin(t, fork)
 	main := git(t, fork, "rev-parse", "main")
-	git(t, fork, "fetch", "-q", envValue(t, env, "UPSTREAM_URL"), "main")
+	git(t, fork, "fetch", "-q", envValue(t, env, "UPSTREAM_URL"), "release")
 	git(t, fork, "push", "-q", "origin", "FETCH_HEAD:refs/heads/try")
 	before := branches(t, origin)
 
@@ -2004,7 +2006,7 @@ func TestSyncNotesAnAttemptThatTheTokenCannotSave(t *testing.T) {
 		tokenOrigin(t, origin)
 		main := git(t, fork, "rev-parse", "main")
 		upstreamChangesAWorkflow(t, env)
-		upstream := git(t, envValue(t, env, "UPSTREAM_URL"), "rev-parse", "main")
+		upstream := git(t, envValue(t, env, "UPSTREAM_URL"), "rev-parse", "release")
 
 		if out, err := bashE(t, fork, syncFunctions(t)+plainMerge+"prepare\n"+afterPrepare+"commit_clean\n", env...); err != nil {
 			t.Fatalf("the sync job failed: %v\n%s", err, out)
@@ -2023,7 +2025,7 @@ func TestSyncNotesAnAttemptThatTheTokenCannotSave(t *testing.T) {
 		tokenOrigin(t, origin)
 		main := git(t, fork, "rev-parse", "main")
 		upstreamChangesAWorkflow(t, env)
-		upstream := git(t, envValue(t, env, "UPSTREAM_URL"), "rev-parse", "main")
+		upstream := git(t, envValue(t, env, "UPSTREAM_URL"), "rev-parse", "release")
 
 		// The merge conflicts, Codex is called and its step fails.
 		syncJobAsksForCodex(t, fork, env, plainMerge)
@@ -2048,7 +2050,7 @@ func TestSyncNotesAnAttemptThatTheTokenCannotSave(t *testing.T) {
 	t.Run("an attempt that can be saved", func(t *testing.T) {
 		fork, env, origin := conflictingFork(t)
 		tokenOrigin(t, origin)
-		upstream := git(t, envValue(t, env, "UPSTREAM_URL"), "rev-parse", "main")
+		upstream := git(t, envValue(t, env, "UPSTREAM_URL"), "rev-parse", "release")
 		syncJobAsksForCodex(t, fork, env, plainMerge)
 		_, codexEnv, out, err := codexJob(t, origin, env, plainMerge, "", "package_failed\n")
 		if err != nil {
